@@ -208,14 +208,22 @@ enum WorkweftBridgeService {
         return output
     }
 
-    /// Check the proposed native edits before committing. SwiftData fetches include
-    /// pending inserts, updates and deletions. No pairing or history is written here.
-    static func validatePendingEdits(_ canvas: CanvasModel, context: ModelContext) throws {
+    struct CardTextEdit {
+        let nativeNodeID: String
+        let title: String
+        let body: String
+    }
+
+    /// SwiftData fetches include pending inserts, updates and deletions. A text
+    /// draft is evaluated in the exported values before editing the live model.
+    static func validatePendingEdits(
+        _ canvas: CanvasModel, context: ModelContext, proposedText: CardTextEdit? = nil
+    ) throws {
         guard canvas.modelContext === context, !canvas.isDeleted else {
             throw WorkweftBridgeError("The selected paired canvas is no longer available.")
         }
         let pairing = try state(canvas)
-        let current = try graph(canvas, state: pairing, context: context)
+        let current = try graph(canvas, state: pairing, context: context, proposedText: proposedText)
         try checkRoundTripSize(
             document: current.document, base: pairing.base, references: pairing.references,
             pairID: pairing.pairId, projectID: pairing.projectId, workspaceID: pairing.workspaceId
@@ -316,7 +324,9 @@ enum WorkweftBridgeService {
     }
 
     private struct Graph { var document: WorkweftCanvasDocument; var nodeMap: [String: String]; var edgeMap: [String: String] }
-    private static func graph(_ canvas: CanvasModel, state: WorkweftBridgeState, context: ModelContext) throws -> Graph {
+    private static func graph(
+        _ canvas: CanvasModel, state: WorkweftBridgeState, context: ModelContext, proposedText: CardTextEdit? = nil
+    ) throws -> Graph {
         try requireOwnership(nodeIDs: Array(state.nodeMap.values), edgeIDs: Array(state.edgeMap.values), canvasID: canvas.id, context: context)
         var mapping = state.nodeMap, edgeMapping = state.edgeMap
         guard Set(mapping.values).count == mapping.count,
@@ -342,6 +352,15 @@ enum WorkweftBridgeService {
             guard let id = reverse[item.id] else { continue }
             let known = state.knownNodes[id], reference = known?.isReference == true
             result.append(.init(id: id, kind: reference ? known!.kind : item.nodeType == .groupFrame ? "group" : "note", refID: reference ? known?.refID : nil, x: item.x, y: item.y, width: item.width, height: item.height, parentID: item.parentNodeId.flatMap { reverse[$0] }, collapsed: item.collapsed, locked: item.locked, title: reference ? "" : item.title, body: reference ? "" : item.body))
+        }
+        if let proposedText {
+            guard let id = reverse[proposedText.nativeNodeID],
+                  let index = result.firstIndex(where: { $0.id == id }),
+                  !result[index].isReference, !result[index].locked else {
+                throw WorkweftBridgeError("The card is missing or read-only.")
+            }
+            result[index].title = proposedText.title
+            result[index].body = proposedText.body
         }
         let present = Set(result.map(\.id))
         let previouslyHidden = WorkweftCanvasDocument(nodes: Array(state.knownNodes.values)).effectiveHiddenIDs

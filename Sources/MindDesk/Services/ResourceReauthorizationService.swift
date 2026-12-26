@@ -14,7 +14,13 @@ enum ResourceReauthorizationService {
         }
     }
 
-    static func applySelectedURL(_ url: URL, to resource: ResourcePinModel, in context: ModelContext) throws {
+    static func applySelectedURL(
+        _ url: URL, to resource: ResourcePinModel, in context: ModelContext,
+        save: (ModelContext) throws -> Void = { try $0.save() }
+    ) throws {
+        guard resource.modelContext === context, !resource.isDeleted else {
+            throw CocoaError(.fileNoSuchFile)
+        }
         let selectedType = ResourceImportService.targetType(for: url)
         guard ResourceAuthorizationPolicy.acceptsReauthorization(
             existingTargetType: resource.targetTypeRaw,
@@ -23,18 +29,14 @@ enum ResourceReauthorizationService {
             throw WorkbenchError.resourceTypeMismatch(expected: resource.targetTypeRaw, selected: selectedType.rawValue)
         }
         let bookmarkData = try BookmarkService().makeBookmark(for: url)
-        resource.securityScopedBookmarkData = bookmarkData
-        resource.displayPath = url.path
-        resource.lastResolvedPath = url.path
-        resource.originalName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-        resource.status = .available
-        resource.updatedAt = .now
-        resource.refreshSearchText()
-        do {
-            try context.save()
-        } catch {
-            context.rollback()
-            throw error
+        try ResourceAccessMetadata.persist(resource, save: { try save(context) }, rollback: { context.rollback() }) {
+            resource.securityScopedBookmarkData = bookmarkData
+            resource.displayPath = url.path
+            resource.lastResolvedPath = url.path
+            resource.originalName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+            resource.status = .available
+            resource.updatedAt = .now
+            resource.refreshSearchText()
         }
     }
 }

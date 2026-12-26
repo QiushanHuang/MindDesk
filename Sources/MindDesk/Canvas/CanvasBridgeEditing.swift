@@ -129,20 +129,25 @@ enum CanvasBridgeEditing {
     static func save(
         _ canvas: CanvasModel, context: ModelContext, allowingRepair: Bool = false
     ) throws -> String? {
-        var warning: String?
-        if canvas.workweftBridgeState != nil {
-            do {
-                try WorkweftBridgeService.validatePendingEdits(canvas, context: context)
-            } catch let error as WorkweftBridgeError {
-                // An old board can have several incompatible fields. Permit
-                // incremental corrections only if the persisted graph already
-                // failed validation, never to introduce a new invalid board.
-                guard allowingRepair, try previouslyInvalid(canvas.id, in: context.container) else { throw error }
-                warning = "Correction saved. More changes are needed before export. \(error.localizedDescription)"
-            }
-        }
+        let warning = try validate(canvas, context: context, allowingRepair: allowingRepair)
         try context.save()
         return warning
+    }
+
+    private static func validate(
+        _ canvas: CanvasModel, context: ModelContext, allowingRepair: @autoclosure () -> Bool,
+        proposedText: WorkweftBridgeService.CardTextEdit? = nil
+    ) throws -> String? {
+        guard canvas.workweftBridgeState != nil else { return nil }
+        do {
+            try WorkweftBridgeService.validatePendingEdits(canvas, context: context, proposedText: proposedText)
+            return nil
+        } catch let error as WorkweftBridgeError {
+            // Permit incremental corrections only if the persisted graph
+            // already failed validation before this edit.
+            guard allowingRepair(), try previouslyInvalid(canvas.id, in: context.container) else { throw error }
+            return "Correction saved. More changes are needed before export. \(error.localizedDescription)"
+        }
     }
 
     private static func previouslyInvalid(_ id: String, in container: ModelContainer) throws -> Bool {
@@ -205,12 +210,21 @@ enum CanvasBridgeEditing {
         }
         if let issue = text.validationMessage { throw WorkweftBridgeError(issue) }
         guard text != draft.original else { return nil }
+        let warning = try validate(canvas, context: context, allowingRepair: text.canRepair(draft.original),
+            proposedText: .init(nativeNodeID: node.id, title: text.title, body: text.body))
+        let originalDate = node.updatedAt
         node.title = text.title
         node.body = text.body
         node.updatedAt = .now
         do {
-            return try save(canvas, context: context, allowingRepair: text.canRepair(draft.original))
+            try context.save()
+            return warning
         } catch {
+            // Older SwiftData versions can clear hasChanges without refreshing
+            // an observed instance. Restore its fields before discarding changes.
+            node.title = draft.original.title
+            node.body = draft.original.body
+            node.updatedAt = originalDate
             context.rollback()
             throw error
         }

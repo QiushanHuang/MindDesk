@@ -1236,21 +1236,11 @@ struct ContentView: View {
             setStatus("Reconnect this resource to open it in Finder.")
             return
         }
-        performResource(resource, actionName: resource.targetType == .folder ? "Opened in Finder" : "Revealed in Finder") { url in
-            switch ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw) {
-            case .open:
-                try FinderService().open(url)
-            case .reveal:
-                try FinderService().reveal(url)
-            }
-            resource.lastOpenedAt = .now
-        }
+        performResource(resource, open: true)
     }
 
     private func revealResource(_ resource: ResourcePinModel) {
-        performResource(resource, actionName: "Revealed") { url in
-            try FinderService().reveal(url)
-        }
+        performResource(resource, open: false)
     }
 
     private func copyResourcePath(_ resource: ResourcePinModel) {
@@ -1258,10 +1248,8 @@ struct ContentView: View {
         setStatus("Copied path: \(resource.displayPath)")
     }
 
-    private func performResource(_ resource: ResourcePinModel, actionName: String, action: (URL) throws -> Void) {
-        ResourceFinderAccess.perform(
-            resource, actionName: actionName, in: modelContext, onStatus: setStatus, action: action
-        )
+    private func performResource(_ resource: ResourcePinModel, open: Bool) {
+        ResourceFinderAccess.show(resource, open: open, in: modelContext, onStatus: setStatus)
     }
 
     private func beginResourceRemoval(_ resource: ResourcePinModel) {

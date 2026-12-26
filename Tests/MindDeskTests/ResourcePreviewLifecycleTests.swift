@@ -18,15 +18,17 @@ final class ResourcePreviewLifecycleTests: XCTestCase {
         context.insert(resource)
         try context.save()
         var messages: [String] = []
-        ResourceFinderAccess.recordAccess(resource, path: "/Demo/NewFolder", actionName: "Opened",
+        ResourceFinderAccess.recordAccess(resource, path: "/Demo/NewFolder", actionName: "Opened", markOpened: true,
                                            onStatus: { messages.append($0) }, save: { try context.save() },
                                            rollback: { XCTFail("Unexpected rollback") })
         XCTAssertEqual(resource.displayPath, "/Demo/NewFolder")
         XCTAssertEqual(resource.lastResolvedPath, "/Demo/NewFolder")
         XCTAssertTrue(resource.searchText.contains("/demo/newfolder"))
         XCTAssertEqual(messages.count, 1)
+        let savedTimestamp = resource.updatedAt
+        XCTAssertEqual(resource.lastOpenedAt, savedTimestamp)
 
-        ResourceFinderAccess.recordAccess(resource, path: "/Demo/ChangedAgain", actionName: "Opened",
+        ResourceFinderAccess.recordAccess(resource, path: "/Demo/ChangedAgain", actionName: "Opened", markOpened: true,
                                            onStatus: { messages.append($0) },
                                            save: { throw CocoaError(.fileWriteNoPermission) },
                                            rollback: { context.rollback() })
@@ -34,9 +36,74 @@ final class ResourcePreviewLifecycleTests: XCTestCase {
         XCTAssertEqual(resource.lastResolvedPath, "/Demo/NewFolder")
         XCTAssertFalse(resource.searchText.contains("changedagain"))
         XCTAssertEqual(resource.status, .available)
+        XCTAssertEqual(resource.updatedAt, savedTimestamp)
+        XCTAssertEqual(resource.lastOpenedAt, savedTimestamp)
+        XCTAssertFalse(context.hasChanges)
         XCTAssertEqual(messages.count, 2)
         XCTAssertTrue(messages[1].contains("Opened"))
         XCTAssertTrue(messages[1].contains("could not update metadata"))
+
+        ResourceFinderAccess.recordAccess(resource, path: "/Demo/Newest", actionName: "Revealed",
+                                           onStatus: { messages.append($0) }, save: { try context.save() },
+                                           rollback: { XCTFail("Unexpected rollback") })
+        XCTAssertEqual(resource.lastOpenedAt, savedTimestamp)
+        let reader = ModelContext(container)
+        let stored = try XCTUnwrap(reader.fetch(FetchDescriptor<ResourcePinModel>()).first)
+        XCTAssertEqual(stored.displayPath, "/Demo/Newest")
+        XCTAssertTrue(stored.searchText.contains("/demo/newest"))
+        XCTAssertFalse(stored.searchText.contains("changedagain"))
+    }
+
+    func testFailedFinderMetadataSaveRestoresLiveObjectEvenIfRollbackDoesNotRefreshIt() {
+        let resource = folder()
+        resource.status = .missingVolume
+        let previousUpdate = resource.updatedAt
+        let previousSearch = resource.searchText
+        var rollbackCount = 0
+        var messages: [String] = []
+        ResourceFinderAccess.recordAccess(resource, path: "/Demo/Moved", actionName: "Opened", markOpened: true,
+            onStatus: { messages.append($0) }, save: { throw CocoaError(.fileWriteNoPermission) },
+            rollback: { rollbackCount += 1 })
+
+        XCTAssertEqual(rollbackCount, 1)
+        XCTAssertEqual(resource.status, .missingVolume)
+        XCTAssertEqual(resource.updatedAt, previousUpdate)
+        XCTAssertEqual(resource.displayPath, "/Demo")
+        XCTAssertEqual(resource.lastResolvedPath, "/Demo")
+        XCTAssertEqual(resource.searchText, previousSearch)
+        XCTAssertNil(resource.lastOpenedAt)
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertTrue(messages[0].contains("could not update metadata"))
+    }
+
+    func testFinderMetadataNeverCommitsOrRollsBackOtherPendingEdits() throws {
+        let container = try ModelContainer(for: ResourcePinModel.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let resource = folder()
+        resource.securityScopedBookmarkData = nil
+        let other = ResourcePinModel(id: "another", title: "Other", targetType: .file, displayPath: "/Demo/file",
+                                     lastResolvedPath: "/Demo/file", scope: .global)
+        context.insert(resource)
+        context.insert(other)
+        try context.save()
+        other.note = "In progress"
+        var messages: [String] = []
+        ResourceFinderAccess.recordAccess(resource, path: "/Demo/Moved", actionName: "Opened", markOpened: true,
+            onStatus: { messages.append($0) }, save: { XCTFail("Unexpected save") },
+            rollback: { XCTFail("Unexpected rollback") })
+        ResourceFinderAccess.perform(resource, actionName: "Opened", in: context,
+            onStatus: { messages.append($0) }) { _ in XCTFail("Missing authorization") }
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertTrue(messages.first?.contains("pending") == true)
+        XCTAssertNil(resource.lastOpenedAt)
+        XCTAssertEqual(resource.displayPath, "/Demo")
+        XCTAssertEqual(resource.status, .available)
+        XCTAssertEqual(other.note, "In progress")
+        XCTAssertTrue(context.hasChanges)
+        let reader = ModelContext(container)
+        let persisted = try reader.fetch(FetchDescriptor<ResourcePinModel>()).first { $0.id == "another" }
+        XCTAssertEqual(persisted?.note, "")
     }
 
     func testMissingAuthorizationNeverRunsFinderAction() throws {

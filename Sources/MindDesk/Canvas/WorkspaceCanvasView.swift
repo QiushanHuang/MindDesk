@@ -3931,33 +3931,8 @@ private struct WorkspaceCanvasEditor: View {
             onStatus("Selected note: \(node.title)")
             return
         }
-        let bookmarkService = BookmarkService()
-        do {
-            let resolved = try bookmarkService.resolveAuthorizedBookmark(
-                resource.securityScopedBookmarkData,
-                fallbackPath: resource.lastResolvedPath,
-                statusRaw: resource.statusRaw
-            )
-            try bookmarkService.access(resolved.url) {
-                switch ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw) {
-                case .open:
-                    try FinderService().open(resolved.url)
-                case .reveal:
-                    try FinderService().reveal(resolved.url)
-                }
-            }
-            resource.lastOpenedAt = .now
-            resource.status = .available
-            resource.updatedAt = .now
-            try modelContext.save()
-            onStatus("Opened \(resource.displayName) in Finder")
+        if ResourceFinderAccess.show(resource, open: true, in: modelContext, onStatus: onStatus) {
             selectedNodeIDs = [node.id]
-        } catch {
-            let actionError = error
-            resource.status = ResourceAccessStatusResolver.failureStatus(for: error, fallbackPath: resource.lastResolvedPath)
-            if saveModelChanges(failurePrefix: "Could not update resource status") {
-                onStatus(actionError.localizedDescription)
-            }
         }
     }
 

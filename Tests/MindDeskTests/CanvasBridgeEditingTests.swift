@@ -1,5 +1,6 @@
 import AppKit
 import MindDeskCore
+import Observation
 import SwiftData
 import SwiftUI
 import XCTest
@@ -346,18 +347,40 @@ final class CanvasBridgeEditingTests: XCTestCase {
         let (context, canvas, nodes) = try fixture(.init(nodes: rows))
         XCTAssertEqual(nodes.count, 1)
         let visible = try XCTUnwrap(nodes.first)
+        let originalDate = visible.updatedAt
+        let draft = PairedCardDraft(visible)
+        @MainActor final class ObservedEdit { var changed = false }
+        let edit = ObservedEdit()
+        withObservationTracking {
+            _ = (visible.title, visible.body, visible.updatedAt)
+        } onChange: {
+            MainActor.assumeIsolated { edit.changed = true }
+        }
         let large = PairedCardText(title: "Okay", body: String(repeating: "🎯", count: 10_000))
         XCTAssertNil(large.validationMessage)
-        XCTAssertThrowsError(try CanvasBridgeEditing.saveText(large, draft: PairedCardDraft(visible),
+        XCTAssertThrowsError(try CanvasBridgeEditing.saveText(large, draft: draft,
             node: visible, canvas: canvas, context: context))
         XCTAssertEqual(visible.title, "A")
         XCTAssertEqual(visible.body, rows[0].body)
+        XCTAssertEqual(visible.updatedAt, originalDate)
+        XCTAssertFalse(edit.changed, "A rejected draft must never reach observers of the live card.")
         XCTAssertFalse(context.hasChanges)
         let extra = CanvasNodeModel(canvasId: canvas.id, title: large.title, body: large.body, nodeType: .note,
             x: 100, y: 150, width: 240, height: 180)
         XCTAssertThrowsError(try CanvasBridgeEditing.insert(extra, canvas: canvas, context: context))
         XCTAssertFalse(context.hasChanges)
         XCTAssertEqual(try export(canvas, context).nodes.count, 28)
+
+        let corrected = PairedCardText(title: "Corrected", body: "Shorter note")
+        XCTAssertNil(try CanvasBridgeEditing.saveText(corrected, draft: draft,
+            node: visible, canvas: canvas, context: context))
+        XCTAssertTrue(edit.changed)
+        XCTAssertEqual(visible.title, corrected.title)
+        XCTAssertEqual(visible.body, corrected.body)
+        XCTAssertFalse(context.hasChanges)
+        let record = try XCTUnwrap(export(canvas, context).nodes.first { $0.id == "n0" })
+        XCTAssertEqual(record.title, corrected.title)
+        XCTAssertEqual(record.body, corrected.body)
     }
 
     func testLegacyFieldsCanBeRepairedOneAtATimeAndDirtyContextIsPreserved() throws {

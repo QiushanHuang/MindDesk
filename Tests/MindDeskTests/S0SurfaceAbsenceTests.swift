@@ -714,6 +714,7 @@ final class S0SurfaceAbsenceTests: XCTestCase {
     func testOrdinaryManifestClipboardFinderTerminalInspectorHelpOverviewAndCanvasSurfacesRemain() throws {
         let rule = "A034"
         let root = try repositoryRoot(rule: rule)
+        let finder = try sourceDocument("Sources/MindDesk/Services/ResourceFinderAccess.swift", root: root, rule: rule)
         let app = try sourceDocument("Sources/MindDesk/App/MindDeskApp.swift", root: root, rule: rule)
         let content = try sourceDocument("Sources/MindDesk/Views/ContentView.swift", root: root, rule: rule)
         let services = try sourceDocument("Sources/MindDesk/Services/SystemServices.swift", root: root, rule: rule)
@@ -749,8 +750,9 @@ final class S0SurfaceAbsenceTests: XCTestCase {
             "clipboardService.copy(snippet.body)",
             "private func copyResourcePath(_ resource: ResourcePinModel)",
             "clipboardService.copy(resource.displayPath)",
-            "try FinderService().open(url)",
-            "try FinderService().reveal(url)",
+            "performResource(resource, open: true)",
+            "performResource(resource, open: false)",
+            "ResourceFinderAccess.show(resource, open: open, in: modelContext, onStatus: setStatus)",
             "case .overview:",
             "WorkspaceResumeBriefView(",
             "case .tasks:",
@@ -784,8 +786,16 @@ final class S0SurfaceAbsenceTests: XCTestCase {
             assertSourceContains(rule: rule, token: token, in: ordering)
         }
         for token in [
+            "enum ResourceFinderAccess", "ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw)",
+            "try service.resolveAuthorizedBookmark", "try service.access(url)",
+            "if opensFolder { try FinderService().open(url) }",
+            "else { try FinderService().reveal(url) }"
+        ] {
+            assertSourceContains(rule: rule, token: token, in: finder)
+        }
+        for token in [
             "clipboardService.copy(item.path)", "clipboardService.copy(snippet.body)",
-            "try FinderService().open", "try FinderService().reveal",
+            "ResourceFinderAccess.show(resource, open: action == .open, in: modelContext, onStatus: onStatus)",
             "try TerminalService().prefill(command: snippet.body", "try TerminalService().run(command: snippet.body"
         ] {
             assertSourceContains(rule: rule, token: token, in: resources)
@@ -799,7 +809,7 @@ final class S0SurfaceAbsenceTests: XCTestCase {
             "private func copyNodePayload(_ node: CanvasNodeModel)",
             "clipboardService.copy(resource.displayPath)", "clipboardService.copy(snippet.body)",
             "clipboardService.copy(workspace.title)", "clipboardService.copy(affordances.copyValue)",
-            "try FinderService().open(resolved.url)", "try FinderService().reveal(resolved.url)",
+            "if ResourceFinderAccess.show(resource, open: true, in: modelContext, onStatus: onStatus)",
             "CanvasEdgeAnimationInteractionPolicy.shouldDeferGlowAnimation("
         ] {
             assertSourceContains(rule: rule, token: token, in: canvas)

@@ -67,6 +67,8 @@ Global Library holds reusable resource references. A resource can appear in seve
 
 Use **Resources used by** to find references from workspace libraries, canvas cards, linked tasks and command folders. Narrow resource lists put paths, status and workspace links below the name. The same actions remain available, and workspace links still open the corresponding project.
 
+If Finder opens a resource but MindDesk cannot save its metadata, the file has already opened. MindDesk keeps the previously saved path and access information. Finish any pending edits, check storage access and retry. A failed reconnect also leaves the previous reference intact.
+
 Snippets store prompts, commands and reusable text. Create, search, edit or copy a snippet, or place it on the canvas. Saving a command does not execute it.
 
 Use **Prompt** for reusable text and **Command** for shell input. Both **Run** and **Open Terminal** show the folder, command and exact Terminal input for review. Run submits the command. Open Terminal only prefills it. The directory guard covers all lines in zsh and bash. If a working folder is missing, explicitly reconnect or replace it before continuing.
@@ -191,6 +193,8 @@ Home 集中显示最近工作区、固定资源和最近片段。按 **⌥⌘1**
 Global Library 保存可复用的资源引用，同一资源可用于多个工作区。可打开原文件、在 Finder 中显示或复制路径。移除引用不会删除原文件。若文件移位或授权失效，请重新关联或授权。
 
 通过 **Resources used by** 可查工作区登记、画布引用、任务关联和命令工作目录。窄列表将路径、状态和工作区链接放到名称下方，点击工作区链接可打开对应项目。
+
+若 Finder 已打开资源，但 MindDesk 提示访问记录保存失败，打开操作仍然有效，原路径和访问授权会保留。请完成待保存的编辑，检查存储权限后再试。重新关联保存失败时也会保留原引用。
 
 Snippets 保存提示词、命令和常用文字，可创建、查找、编辑、复制或放到画布上。保存命令不会执行它。
 

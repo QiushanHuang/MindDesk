@@ -3650,7 +3650,12 @@ final class AppBehaviorTests: XCTestCase {
 
         XCTAssertTrue(resourceViewsSource.contains(".simultaneousGesture(TapGesture(count: 2).onEnded"))
         XCTAssertTrue(resourceViewsSource.contains("perform(ResourceRowGestureActionPolicy.doubleClickActionID)"))
-        XCTAssertTrue(resourceViewsSource.contains("ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw)"))
+        XCTAssertTrue(resourceViewsSource.contains("ResourceFinderAccess.show(resource, open: action == .open"))
+        let finderSource = try String(
+            contentsOf: repositoryRoot.appendingPathComponent("Sources/MindDesk/Services/ResourceFinderAccess.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(finderSource.contains("ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw)"))
     }
 
     func testGlobalLibraryResourceSectionsSeparateFoldersFilesAndAcceptMatchingDrops() throws {

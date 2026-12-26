@@ -154,58 +154,6 @@ enum ResourceRowGestureActionPolicy {
     static let doubleClickActionID: ResourceRowActionID = .open
 }
 
-@MainActor
-enum ResourceFinderAccess {
-    static func show(_ resource: ResourcePinModel, open: Bool, in context: ModelContext, onStatus: (String) -> Void) {
-        let opensFolder = open && ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw) == .open
-        perform(resource, actionName: opensFolder ? "Opened in Finder" : "Revealed in Finder",
-                in: context, onStatus: onStatus) { url in
-            if opensFolder { try FinderService().open(url) }
-            else { try FinderService().reveal(url) }
-            if open { resource.lastOpenedAt = .now }
-        }
-    }
-
-    static func perform(_ resource: ResourcePinModel, actionName: String, in context: ModelContext,
-                        onStatus: (String) -> Void, action: (URL) throws -> Void) {
-        let service = BookmarkService()
-        let url: URL
-        do {
-            url = try service.resolveAuthorizedBookmark(resource.securityScopedBookmarkData,
-                                                         fallbackPath: resource.lastResolvedPath,
-                                                         statusRaw: resource.statusRaw).url
-            try service.access(url) { try action(url) }
-        } catch {
-            resource.status = ResourceAccessStatusResolver.failureStatus(for: error, fallbackPath: resource.lastResolvedPath)
-            do { try context.save() } catch { context.rollback() }
-            onStatus(error.localizedDescription)
-            return
-        }
-        // A successful Finder action cannot be rolled back by a later metadata save failure.
-        recordAccess(resource, path: url.path, actionName: actionName, onStatus: onStatus,
-                     save: { try context.save() }, rollback: { context.rollback() })
-    }
-
-    static func recordAccess(_ resource: ResourcePinModel, path: String, actionName: String,
-                             onStatus: (String) -> Void, save: () throws -> Void, rollback: () -> Void) {
-        let message = "\(actionName) \(resource.displayName)"
-        if resource.lastResolvedPath != path || resource.displayPath != path {
-            resource.lastResolvedPath = path
-            resource.displayPath = path
-            resource.refreshSearchText()
-        }
-        resource.status = .available
-        resource.updatedAt = .now
-        do {
-            try save()
-            onStatus(message)
-        } catch {
-            rollback()
-            onStatus("\(message), but could not update metadata. \(error.localizedDescription)")
-        }
-    }
-}
-
 struct ResourceListView: View {
     @Environment(\.modelContext) private var modelContext
     let title: String
