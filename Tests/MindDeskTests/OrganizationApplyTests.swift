@@ -232,14 +232,17 @@ final class OrganizationApplyTests: XCTestCase {
         summary.updatedAt = .now
         try context.save()
         let canvasID = canvas.id
+        // Keep the SwiftData context on its original actor. Some SDKs import
+        // the UndoManager callback's target parameter as task-isolated.
+        let restoreMove: @MainActor () -> Void = {
+            do {
+                _ = try changes.restore(in: context, canvasID: canvasID)
+                try context.save()
+            } catch { XCTFail(error.localizedDescription) }
+        }
         undo.beginUndoGrouping()
-        undo.registerUndo(withTarget: context) { model in
-            MainActor.assumeIsolated {
-                do {
-                    _ = try changes.restore(in: model, canvasID: canvasID)
-                    try model.save()
-                } catch { XCTFail(error.localizedDescription) }
-            }
+        undo.registerUndo(withTarget: context) { _ in
+            MainActor.assumeIsolated { restoreMove() }
         }
         undo.endUndoGrouping()
         undo.undo()
