@@ -65,7 +65,8 @@ jobs:
           RELEASE_PLATFORM_SUFFIX: macOS-ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          ./script/package_release.sh --mode adhoc --allow-adhoc
+          # Exercise the /tmp -> /private/tmp alias in the SwiftPM resource accessor.
+          TMPDIR=/private/tmp ./script/package_release.sh --mode adhoc --allow-adhoc
           version="$(tr -d '[:space:]' <VERSION)"
           artifact_dir="dist/release/MindDesk-v${version}-${RELEASE_PLATFORM_SUFFIX}-adhoc/artifacts"
           ./script/verify_release_artifacts.sh --artifact-dir "$artifact_dir" --source-head "$SOURCE_HEAD" \

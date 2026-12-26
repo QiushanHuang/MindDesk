@@ -336,7 +336,9 @@ def sha(path, replacement=None):
             prefixes.add(scratch[len("/private"):])
         if scratch_argument.startswith("/private/tmp/"):
             prefixes.add(scratch_argument[len("/private"):])
-        for prefix in prefixes:
+        # /tmp/... is a suffix of /private/tmp/... on macOS. Replacing the
+        # alias first leaves a stray /private in the generated resource path.
+        for prefix in sorted(prefixes, key=len, reverse=True):
             data = data.replace(prefix.encode(), replacement.encode())
     return hashlib.sha256(data).hexdigest()
 
