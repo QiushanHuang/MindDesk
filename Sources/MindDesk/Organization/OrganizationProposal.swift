@@ -5,6 +5,7 @@ enum OrganizationIntent: String, Codable, CaseIterable, Sendable {
 }
 
 struct OrganizationCard: Codable, Equatable, Identifiable, Sendable {
+    static let unavailableKind = "unavailableReference"
     var id: String
     var title: String
     var body: String
@@ -38,6 +39,7 @@ struct OrganizationLink: Codable, Equatable, Sendable {
 }
 
 struct OrganizationRequest: Codable, Equatable, Sendable {
+    static let guidanceByteLimit = 4_000
     var workspaceID: String
     var canvasID: String
     var intent: OrganizationIntent
@@ -62,8 +64,8 @@ struct OrganizationRequest: Codable, Equatable, Sendable {
               Set(links.map(\.id)).count == links.count else {
             throw OrganizationError.invalidInput("The context is too large or contains ambiguous object IDs. Choose fewer cards or Selection + groups.")
         }
-        try checkedText(instructions, maximum: 4_000, allowEmpty: true)
-        try checkedText(revisionFeedback, maximum: 4_000, allowEmpty: true)
+        try checkedText(instructions, maximum: Self.guidanceByteLimit, allowEmpty: true, field: "Instructions")
+        try checkedText(revisionFeedback, maximum: Self.guidanceByteLimit, allowEmpty: true, field: "Feedback")
         let knownIDs = Set((cards + referenceCards).map(\.id))
         for link in links {
             guard knownIDs.contains(link.sourceID), knownIDs.contains(link.targetID) else { throw OrganizationError.invalidProposal }
@@ -73,6 +75,9 @@ struct OrganizationRequest: Codable, Equatable, Sendable {
             try checkedText(link.targetArrow, maximum: 40)
         }
         for card in cards + referenceCards {
+            guard card.kind != OrganizationCard.unavailableKind else {
+                throw OrganizationError.invalidInput("A linked card is missing or outside this workspace. Exclude it from the selection or choose a smaller context.")
+            }
             try checkedText(card.id, maximum: 200)
             try checkedText(card.title, maximum: 500, allowEmpty: true)
             try checkedText(card.body, maximum: 20_000, allowEmpty: true)
@@ -102,27 +107,37 @@ struct OrganizationProposal: Codable, Equatable, Sendable {
 
     func validate(for request: OrganizationRequest) throws {
         try request.validate()
-        try checkedText(summary, maximum: 12_000, allowEmpty: request.intent != .summarize)
         guard groups.count <= request.cards.count, tasks.count <= 50 else { throw OrganizationError.invalidProposal }
         switch request.intent {
         case .summarize: guard groups.isEmpty, tasks.isEmpty else { throw OrganizationError.invalidProposal }
         case .classify, .arrange: guard summary.isEmpty, tasks.isEmpty, !groups.isEmpty else { throw OrganizationError.invalidProposal }
         case .extractTasks: guard summary.isEmpty, groups.isEmpty else { throw OrganizationError.invalidProposal }
         }
+        try validateEdits(for: request.intent)
         let ids = Set(request.cards.map(\.id))
         var placed = Set<String>()
         for group in groups {
-            try checkedText(group.name, maximum: 200)
             guard !group.cardIDs.isEmpty, group.cardIDs.count <= ids.count else { throw OrganizationError.invalidProposal }
             for id in group.cardIDs {
                 guard ids.contains(id), placed.insert(id).inserted else { throw OrganizationError.invalidProposal }
             }
         }
         for task in tasks {
-            try checkedText(task.title, maximum: 500)
-            try checkedText(task.details, maximum: 4_000, allowEmpty: true)
             guard !task.sourceCardIDs.isEmpty, Set(task.sourceCardIDs).count == task.sourceCardIDs.count,
                   Set(task.sourceCardIDs).isSubset(of: ids) else { throw OrganizationError.invalidProposal }
+        }
+    }
+
+    /// Cheap inline checks for the editable fields. Full validation, including
+    /// source ownership and request size, still runs before applying a preview.
+    func validateEdits(for intent: OrganizationIntent) throws {
+        try checkedText(summary, maximum: 12_000, allowEmpty: intent != .summarize, field: "Summary")
+        for (index, group) in groups.enumerated() {
+            try checkedText(group.name, maximum: 200, field: "Group \(index + 1) name")
+        }
+        for (index, task) in tasks.enumerated() {
+            try checkedText(task.title, maximum: 500, field: "Task \(index + 1) title")
+            try checkedText(task.details, maximum: 4_000, allowEmpty: true, field: "Task \(index + 1) details")
         }
     }
 
@@ -145,8 +160,11 @@ enum OrganizationError: LocalizedError {
     }
 }
 
-private func checkedText(_ value: String, maximum: Int, allowEmpty: Bool = false) throws {
-    guard value.utf8.count <= maximum, allowEmpty || !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        throw OrganizationError.invalidInput("Card or preview text is blank or exceeds its size limit.")
+private func checkedText(_ value: String, maximum: Int, allowEmpty: Bool = false, field: String = "Card text") throws {
+    guard value.utf8.count <= maximum else {
+        throw OrganizationError.invalidInput("\(field) exceeds \(maximum.formatted()) UTF-8 bytes.")
+    }
+    if !allowEmpty && value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        throw OrganizationError.invalidInput("\(field) can’t be blank.")
     }
 }

@@ -19,14 +19,29 @@ private struct WorkspaceReentryBriefMapperScopedInputs {
     var nodes: [WorkspaceReentryCanvasNodeRecord]
     var edges: [WorkspaceReentryCanvasEdgeRecord]
 
+    var limited: (summary: WorkspaceReentryCanvasSummary, budget: WorkspaceReentryBriefBudgetDecision)?
+
+    func brief(now: Date) -> WorkspaceReentryBrief {
+        if let limited {
+            return WorkspaceReentryBriefPolicy.countsOnlyBrief(
+                workspaceID: workspace.id, resources: resources, workspaceTodos: todos,
+                canvasSummary: limited.summary, budget: limited.budget, now: now
+            )
+        }
+        return WorkspaceReentryBriefPolicy.brief(
+            for: workspace, resources: resources, snippets: snippets, todos: todos,
+            canvases: canvases, nodes: nodes, edges: edges, now: now
+        )
+    }
+
     var stats: WorkspaceReentryBriefMapperScopedInputStats {
         WorkspaceReentryBriefMapperScopedInputStats(
             resourceRecordCount: resources.count,
             snippetRecordCount: snippets.count,
             todoRecordCount: todos.count,
             canvasRecordCount: canvases.count,
-            nodeRecordCount: nodes.count,
-            edgeRecordCount: edges.count
+            nodeRecordCount: limited?.budget.stats.nodeCount ?? nodes.count,
+            edgeRecordCount: limited?.budget.stats.edgeCount ?? edges.count
         )
     }
 }
@@ -52,16 +67,7 @@ enum WorkspaceReentryBriefMapper {
             edges: edges
         )[workspace.id] ?? emptyScopedInputs(for: workspace)
 
-        return WorkspaceReentryBriefPolicy.brief(
-            for: inputs.workspace,
-            resources: inputs.resources,
-            snippets: inputs.snippets,
-            todos: inputs.todos,
-            canvases: inputs.canvases,
-            nodes: inputs.nodes,
-            edges: inputs.edges,
-            now: now
-        )
+        return inputs.brief(now: now)
     }
 
     static func scopedInputStats(
@@ -109,16 +115,7 @@ enum WorkspaceReentryBriefMapper {
         var briefs: [String: WorkspaceReentryBrief] = [:]
         for workspace in cappedWorkspaces where briefs[workspace.id] == nil {
             let inputs = inputsByWorkspaceID[workspace.id] ?? emptyScopedInputs(for: workspace)
-            briefs[workspace.id] = WorkspaceReentryBriefPolicy.brief(
-                for: inputs.workspace,
-                resources: inputs.resources,
-                snippets: inputs.snippets,
-                todos: inputs.todos,
-                canvases: inputs.canvases,
-                nodes: inputs.nodes,
-                edges: inputs.edges,
-                now: now
-            )
+            briefs[workspace.id] = inputs.brief(now: now)
         }
         return briefs
     }
@@ -155,27 +152,26 @@ enum WorkspaceReentryBriefMapper {
     ) -> [String: WorkspaceReentryBriefMapperScopedInputs] {
         let scopedWorkspaces = uniqueWorkspacesPreservingFirstOccurrence(Array(workspaces.prefix(6)))
         let workspaceIDs = Set(scopedWorkspaces.map(\.id))
-        let workspaceIDOrder = scopedWorkspaces.map(\.id)
         guard !workspaceIDs.isEmpty else { return [:] }
 
         var todosByWorkspaceID: [String: [WorkspaceTodoModel]] = [:]
-        var resourceReferenceIDsByWorkspaceID: [String: Set<String>] = [:]
+        var workspacesByResource: [String: Set<String>] = [:]
         for todo in todos where workspaceIDs.contains(todo.workspaceId) {
             todosByWorkspaceID[todo.workspaceId, default: []].append(todo)
             if !todo.isCompleted, let linkedResourceId = todo.linkedResourceId {
-                resourceReferenceIDsByWorkspaceID[todo.workspaceId, default: []].insert(linkedResourceId)
+                workspacesByResource[linkedResourceId, default: []].insert(todo.workspaceId)
             }
         }
 
         var canvasesByWorkspaceID: [String: [CanvasModel]] = [:]
         var workspaceIDByCanvasID: [String: String] = [:]
-        for canvas in canvases where workspaceIDs.contains(canvas.workspaceId) {
+        for canvas in canvases where workspaceIDs.contains(canvas.workspaceId) && canvas.workweftBridgeState == nil {
             canvasesByWorkspaceID[canvas.workspaceId, default: []].append(canvas)
             workspaceIDByCanvasID[canvas.id] = canvas.workspaceId
         }
 
         var nodesByWorkspaceID: [String: [CanvasNodeModel]] = [:]
-        var snippetReferenceIDsByWorkspaceID: [String: Set<String>] = [:]
+        var workspacesBySnippet: [String: Set<String>] = [:]
         for node in nodes {
             guard let workspaceID = workspaceIDByCanvasID[node.canvasId] else { continue }
             nodesByWorkspaceID[workspaceID, default: []].append(node)
@@ -187,22 +183,22 @@ enum WorkspaceReentryBriefMapper {
             edgesByWorkspaceID[workspaceID, default: []].append(edge)
         }
 
-        let detailedWorkspaceIDs = Set(workspaceIDs.filter { workspaceID in
-            WorkspaceReentryBriefBudgetPolicy.decision(
+        let budgets = Dictionary(uniqueKeysWithValues: workspaceIDs.map { workspaceID in
+            (workspaceID, WorkspaceReentryBriefBudgetPolicy.decision(
                 stats: WorkspaceReentryBriefInputStats(
                     nodeCount: nodesByWorkspaceID[workspaceID, default: []].count,
                     edgeCount: edgesByWorkspaceID[workspaceID, default: []].count,
                     todoCount: todosByWorkspaceID[workspaceID, default: []].count
                 )
-            ).mode == .detailed
+            ))
         })
-        for workspaceID in detailedWorkspaceIDs {
+        for (workspaceID, budget) in budgets where budget.mode == .detailed {
             for node in nodesByWorkspaceID[workspaceID, default: []] {
                 if node.objectType == "resourcePin", let objectID = node.objectId {
-                    resourceReferenceIDsByWorkspaceID[workspaceID, default: []].insert(objectID)
+                    workspacesByResource[objectID, default: []].insert(workspaceID)
                 }
                 if node.objectType == "snippet", let objectID = node.objectId {
-                    snippetReferenceIDsByWorkspaceID[workspaceID, default: []].insert(objectID)
+                    workspacesBySnippet[objectID, default: []].insert(workspaceID)
                 }
             }
         }
@@ -214,8 +210,7 @@ enum WorkspaceReentryBriefMapper {
                workspaceIDs.contains(workspaceID) {
                 resourcesByWorkspaceID[workspaceID, default: []].append(resource)
             } else if resource.scopeRaw == WorkbenchScope.global.rawValue {
-                for workspaceID in workspaceIDOrder
-                    where resourceReferenceIDsByWorkspaceID[workspaceID, default: []].contains(resource.id) {
+                for workspaceID in workspacesByResource[resource.id, default: []] {
                     resourcesByWorkspaceID[workspaceID, default: []].append(resource)
                 }
             }
@@ -228,8 +223,7 @@ enum WorkspaceReentryBriefMapper {
                workspaceIDs.contains(workspaceID) {
                 snippetsByWorkspaceID[workspaceID, default: []].append(snippet)
             } else if snippet.scopeRaw == WorkbenchScope.global.rawValue {
-                for workspaceID in workspaceIDOrder
-                    where snippetReferenceIDsByWorkspaceID[workspaceID, default: []].contains(snippet.id) {
+                for workspaceID in workspacesBySnippet[snippet.id, default: []] {
                     snippetsByWorkspaceID[workspaceID, default: []].append(snippet)
                 }
             }
@@ -237,6 +231,21 @@ enum WorkspaceReentryBriefMapper {
 
         return Dictionary(uniqueKeysWithValues: scopedWorkspaces.map { workspace in
             let workspaceID = workspace.id
+            let localNodes = nodesByWorkspaceID[workspaceID, default: []]
+            let localEdges = edgesByWorkspaceID[workspaceID, default: []]
+            let localCanvases = canvasesByWorkspaceID[workspaceID, default: []]
+            var limited: (WorkspaceReentryCanvasSummary, WorkspaceReentryBriefBudgetDecision)?
+            if let budget = budgets[workspaceID], budget.mode == .countsOnly {
+                let lastChange = [
+                    localCanvases.lazy.map(\.updatedAt).max(),
+                    localNodes.lazy.map(\.updatedAt).max(),
+                    localEdges.lazy.map(\.updatedAt).max()
+                ].compactMap { $0 }.max()
+                limited = (WorkspaceReentryCanvasSummary(
+                    canvasCount: localCanvases.count, cardCount: localNodes.count,
+                    validLinkCount: 0, lastUpdatedAt: lastChange
+                ), budget)
+            }
             return (
                 workspaceID,
                 WorkspaceReentryBriefMapperScopedInputs(
@@ -244,9 +253,10 @@ enum WorkspaceReentryBriefMapper {
                     resources: resourcesByWorkspaceID[workspaceID, default: []].map(resourceRecord),
                     snippets: snippetsByWorkspaceID[workspaceID, default: []].map(snippetRecord),
                     todos: todosByWorkspaceID[workspaceID, default: []].map(todoRecord),
-                    canvases: canvasesByWorkspaceID[workspaceID, default: []].map(canvasRecord),
-                    nodes: nodesByWorkspaceID[workspaceID, default: []].map(nodeRecord),
-                    edges: edgesByWorkspaceID[workspaceID, default: []].map(edgeRecord)
+                    canvases: localCanvases.map(canvasRecord),
+                    nodes: limited == nil ? localNodes.map(nodeRecord) : [],
+                    edges: limited == nil ? localEdges.map(edgeRecord) : [],
+                    limited: limited
                 )
             )
         })
@@ -292,7 +302,7 @@ enum WorkspaceReentryBriefMapper {
             id: resource.id,
             workspaceId: resource.workspaceId,
             title: resource.displayName,
-            status: resource.statusRaw,
+            status: resource.needsReconnect ? ResourceStatus.unavailable.rawValue : resource.statusRaw,
             scope: resource.scopeRaw,
             updatedAt: resource.updatedAt,
             lastOpenedAt: resource.lastOpenedAt

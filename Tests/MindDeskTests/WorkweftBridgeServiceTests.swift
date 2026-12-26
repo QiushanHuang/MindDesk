@@ -17,6 +17,53 @@ final class WorkweftBridgeServiceTests: XCTestCase {
     private func preview(_ package: WorkweftBridgePackage, _ context: ModelContext) throws -> WorkweftBridgeImportPreview {
         try WorkweftBridgeService.preview(data: JSONEncoder().encode(package), workspaceID: "workspace", context: context)
     }
+    func testExactPairedNavigationUsesMappedNodeAndRejectsAnotherWorkspace() throws {
+        let context = try context()
+        let receipt = try WorkweftBridgeService.apply(preview: preview(package(), context), context: context)
+        let request = try WorkweftNavigation(url: URL(string: "minddesk://workweft?pair=pair&project=project&workspace=workspace&node=note")!)
+        let target = try WorkweftBridgeService.navigationTarget(request, context: context)
+        XCTAssertEqual(target.canvasID, receipt.canvasID)
+        XCTAssertNotNil(target.nodeID)
+        let node = try XCTUnwrap(try context.fetch(FetchDescriptor<CanvasNodeModel>()).first { $0.id == target.nodeID })
+        XCTAssertEqual(node.title, "Initial note")
+        let wrong = try WorkweftNavigation(url: URL(string: "minddesk://workweft?pair=pair&project=project&workspace=foreign")!)
+        XCTAssertThrowsError(try WorkweftBridgeService.navigationTarget(wrong, context: context))
+    }
+
+    func testPresentationCarriesExactWorkspaceAndNodeTogetherForEachOpen() throws {
+        let context = try context()
+        _ = try WorkweftBridgeService.apply(preview: preview(package(), context), context: context)
+        let workspace = try XCTUnwrap(try context.fetch(FetchDescriptor<WorkspaceModel>()).first)
+        let request = try WorkweftNavigation(url: URL(string: "minddesk://workweft?pair=pair&project=project&workspace=workspace&node=note")!)
+        let target = try WorkweftBridgeService.navigationTarget(request, context: context)
+        let first = WorkweftBridgePresentation(workspace: workspace, navigationTarget: target)
+        let next = WorkweftBridgePresentation(workspace: workspace, navigationTarget: target)
+        XCTAssertEqual(first.workspace.id, request.workspaceID)
+        XCTAssertEqual(first.navigationTarget, target)
+        XCTAssertNotEqual(first.id, next.id, "Repeated exact opens must deliver a fresh presentation request")
+        XCTAssertNil(WorkweftBridgePresentation(workspace: workspace).navigationTarget)
+    }
+
+    func testNavigationNeverReplacesAnOpenReviewOrInterferesWithATransfer() {
+        let active = WorkweftBridgePresentation(workspace: WorkspaceModel(title: "Working copy"))
+        for review in [nil, active] as [WorkweftBridgePresentation?] {
+            for sheet in [false, true] {
+                for transfer in [false, true] {
+                    let check = {
+                        try WorkweftBridgePresentation.requireAvailable(
+                            current: review, sheetIsOpen: sheet, transferInProgress: transfer
+                        )
+                    }
+                    if review == nil && !sheet && !transfer {
+                        XCTAssertNoThrow(try check())
+                    } else {
+                        XCTAssertThrowsError(try check())
+                    }
+                }
+            }
+        }
+    }
+
     func testReviewedImportAndExportRetainIDsAndReadOnlyReferences() throws {
         let context = try context()
         let bookmark = ResourcePinModel(id: "bookmark", title: "Local only", targetType: .file, displayPath: "/fictional", lastResolvedPath: "/fictional", securityScopedBookmarkData: Data([1, 2, 3]), scope: .global)
@@ -136,6 +183,79 @@ final class WorkweftBridgeServiceTests: XCTestCase {
         XCTAssertTrue(try context.fetch(FetchDescriptor<CanvasEdgeModel>()).isEmpty)
         let result = try JSONDecoder().decode(WorkweftBridgePackage.self, from: WorkweftBridgeService.export(canvasID: receipt.canvasID, context: context))
         XCTAssertTrue(result.document.semanticallyEquals(input.document))
+    }
+
+    func testNewBaseAndReferencesCannotMakeAnImportUnexportable() throws {
+        let context = try context()
+        let text = String(repeating: "x", count: 9_800)
+        let cards = (0..<65).map { WorkweftCanvasNode(id: "n\($0)", kind: "note", title: "A", body: text) }
+        let refs = (0..<135).map { WorkweftBridgeReference(kind: "task", refID: "t\($0)", title: "T", body: text) }
+        let incoming = WorkweftBridgePackage(pairId: "large", projectId: "test",
+                                             document: .init(nodes: cards), references: refs)
+        let data = try JSONEncoder().encode(incoming)
+        XCTAssertLessThan(data.count, WorkweftCanvasLimits.packageBytes)
+        let proposal = try preview(incoming, context)
+        XCTAssertThrowsError(try WorkweftBridgeService.review(preview: proposal, choices: [:])) {
+            XCTAssertTrue($0.localizedDescription.contains("2.5 MB"))
+        }
+        XCTAssertThrowsError(try WorkweftBridgeService.apply(preview: proposal, context: context))
+        XCTAssertFalse(context.hasChanges)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<CanvasModel>()), 0)
+    }
+
+    func testFailedFileExportDoesNotConsumeUndoOrRecordANewPairingBase() throws {
+        struct WriteFailure: Error {}
+        let context = try context()
+        let receipt = try WorkweftBridgeService.apply(preview: preview(package(), context), context: context)
+        let canvas = try XCTUnwrap(try context.fetch(FetchDescriptor<CanvasModel>()).first)
+        let original = canvas.workweftBridgeState
+        var didCallWriter = false
+        XCTAssertThrowsError(try WorkweftBridgeService.export(canvasID: receipt.canvasID, context: context) { data in
+            didCallWriter = true
+            XCTAssertFalse(data.isEmpty)
+            XCTAssertEqual(canvas.workweftBridgeState, original)
+            throw WriteFailure()
+        }) { XCTAssertTrue($0 is WriteFailure) }
+        XCTAssertTrue(didCallWriter)
+        XCTAssertFalse(context.hasChanges)
+        XCTAssertEqual(canvas.workweftBridgeState, original)
+        try WorkweftBridgeService.undo(receipt: receipt, context: context)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<CanvasModel>()), 0)
+    }
+
+    func testReviewUsesExistingLinkedTitlesWhenPackageOmitsReferences() throws {
+        let context = try context()
+        let initial = package()
+        _ = try WorkweftBridgeService.apply(preview: preview(initial, context), context: context)
+        var update = initial
+        update.references = nil
+        update.base = initial.document
+        update.document.nodes[1].x += 250
+        let review = try preview(update, context)
+        let content = WorkweftBridgeReviewContent.make(document: review.merge.document, references: review.displayReferences)
+        XCTAssertEqual(content.cards.first { $0.id == "task:task-1" }?.title, "Workweft task")
+        XCTAssertEqual(try WorkweftBridgeService.review(preview: review, choices: [:]).document, review.merge.document)
+        let receipt = try WorkweftBridgeService.apply(preview: review, context: context)
+        let node = try XCTUnwrap(try context.fetch(FetchDescriptor<CanvasNodeModel>()).first { $0.objectId == "task-1" })
+        XCTAssertEqual(node.title, "Workweft task")
+        try WorkweftBridgeService.undo(receipt: receipt, context: context)
+        XCTAssertEqual(node.title, "Workweft task")
+    }
+
+    func testLayoutPreviewExcludesHiddenDescendantsAndTheirConnections() throws {
+        let document = WorkweftCanvasDocument(nodes: [
+            .init(id: "g", kind: "group", hidden: true, title: "Hidden group"),
+            .init(id: "x", kind: "note", x: 7000, parentID: "g", title: "Child"),
+            .init(id: "a", kind: "note", x: 20, title: "A"),
+            .init(id: "b", kind: "note", x: 300, title: "B")
+        ], edges: [
+            .init(id: "hide", source: "x", target: "a"), .init(id: "show", source: "a", target: "b")
+        ])
+        try document.validate()
+        let map = try XCTUnwrap(WorkspaceMapThumbnail(document: document, titles: ["x": "Child", "a": "A", "b": "B"]))
+        XCTAssertEqual(map.cards.compactMap(\.label), ["A", "B"])
+        XCTAssertEqual(map.links.count, 1)
+        XCTAssertEqual(map.bounds.maxX, 540)
     }
 
     func testOptInActualWorkweftPackageRoundTrip() throws {

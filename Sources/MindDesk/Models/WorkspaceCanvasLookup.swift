@@ -63,8 +63,10 @@ final class WorkspacePrimaryCanvasStore {
         discardProvisioningImplementation(contextID)
     }
 
-    static func live(container: ModelContainer) -> WorkspacePrimaryCanvasStore {
-        let backend = WorkspacePrimaryCanvasLiveStoreBackend(container: container)
+    static func live(
+        container: ModelContainer, initialZoom: Double = CanvasZoomBaseline.standardBaseline
+    ) -> WorkspacePrimaryCanvasStore {
+        let backend = WorkspacePrimaryCanvasLiveStoreBackend(container: container, initialZoom: initialZoom)
         return WorkspacePrimaryCanvasStore(
             lookup: { workspaceID, phase in
                 try backend.lookup(workspaceID: workspaceID, phase: phase)
@@ -88,10 +90,14 @@ final class WorkspacePrimaryCanvasStore {
 @MainActor
 private final class WorkspacePrimaryCanvasLiveStoreBackend {
     private let container: ModelContainer
+    private let initialZoom: Double
     private var provisioningContexts: [Foundation.UUID: ModelContext] = [:]
 
-    init(container: ModelContainer) {
+    init(container: ModelContainer, initialZoom: Double) {
         self.container = container
+        self.initialZoom = initialZoom.isFinite
+            ? min(max(initialZoom, CanvasZoomBaseline.minimumZoom), CanvasZoomBaseline.maximumZoom)
+            : CanvasZoomBaseline.standardBaseline
     }
 
     func lookup(
@@ -137,7 +143,8 @@ private final class WorkspacePrimaryCanvasLiveStoreBackend {
         context.insert(
             CanvasModel(
                 workspaceId: workspaceID,
-                title: "Workspace Map"
+                title: "Workspace Map",
+                zoom: initialZoom
             )
         )
         do {

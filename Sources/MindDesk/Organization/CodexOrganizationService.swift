@@ -2,8 +2,7 @@ import Foundation
 import Darwin
 
 /// Produces data-only previews. This service never applies a proposal to a canvas.
-@MainActor
-final class CodexOrganizationService {
+actor CodexOrganizationService {
     private let executableURL: URL?
     private let timeout: TimeInterval
     private let environment: [String: String]
@@ -46,20 +45,31 @@ final class CodexOrganizationService {
         try Data(prompt.utf8).write(to: input)
         let stdin = try FileHandle(forReadingFrom: input)
         defer { try? stdin.close() }
+        let events = AsyncStream<Event>.makeStream()
+        defer { events.continuation.finish() }
+        let send = events.continuation
+        // Watch the private directory first: the CLI may create or atomically
+        // replace its result. Do not require the output file to exist at launch.
+        guard let directoryWatch = watch(directory, mask: .write, onEvent: { send.yield(.directoryChanged) }) else {
+            throw OrganizationError.invalidProposal
+        }
+        defer { directoryWatch.cancel() }
         let stdout = Pipe(), stderr = Pipe()
         let budget = OutputBudget(limit: Self.maximumOutput)
         for pipe in [stdout, stderr] {
             pipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil }
-                else { budget.consume(data.count) }
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    send.yield(.drained)
+                } else if budget.didExceedLimit(adding: data.count) {
+                    send.yield(.overflow)
+                }
             }
         }
         defer {
             for pipe in [stdout, stderr] {
                 pipe.fileHandleForReading.readabilityHandler = nil
-                try? pipe.fileHandleForReading.close()
-                try? pipe.fileHandleForWriting.close()
             }
         }
         let process = Process()
@@ -72,39 +82,135 @@ final class CodexOrganizationService {
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = stderr
+        process.terminationHandler = { send.yield(.exited($0.terminationStatus)) }
+        try Task.checkCancellation()
         try process.run()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
-        do {
-            while process.isRunning {
-                try Task.checkCancellation()
-                let resultSize = try outputSize(output)
-                if budget.exceeded || resultSize > Self.maximumOutput { throw OrganizationError.outputTooLarge }
-                if ContinuousClock.now >= deadline { throw OrganizationError.timedOut }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            try Task.checkCancellation()
-            guard !budget.exceeded else { throw OrganizationError.outputTooLarge }
-            guard process.terminationStatus == 0 else { throw OrganizationError.failed(process.terminationStatus) }
-            guard try outputSize(output) <= Self.maximumOutput else { throw OrganizationError.outputTooLarge }
-            let handle = try FileHandle(forReadingFrom: output)
-            defer { try? handle.close() }
-            let data = try handle.read(upToCount: Self.maximumOutput + 1) ?? Data()
-            guard data.count <= Self.maximumOutput else { throw OrganizationError.outputTooLarge }
-            let proposal: OrganizationProposal
-            do { proposal = try JSONDecoder().decode(OrganizationProposal.self, from: data) }
-            catch { throw OrganizationError.invalidProposal }
-            try proposal.validate(for: request)
-            return proposal
-        } catch {
-            if process.isRunning {
-                process.terminate()
-                // Independent sleep still runs if the caller's task was cancelled.
-                await Task.detached { try? await Task.sleep(for: .milliseconds(150)) }.value
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                process.waitUntilExit()
-            }
-            throw error
+        let launcher = LaunchIdentity(process.processIdentifier, parent: getpid())
+
+        // The monitor remains alive on cancellation, so no cleanup can race a
+        // process that is still writing into our temporary directory.
+        let monitor = Task {
+            try await waitForExit(process, launcher: launcher, output: output, events: events.stream, send: send)
         }
+        try await withTaskCancellationHandler {
+            try await monitor.value
+        } onCancel: {
+            send.yield(.cancel)
+        }
+        try Task.checkCancellation()
+        let data = try Self.readResult(output)
+        let proposal: OrganizationProposal
+        do { proposal = try JSONDecoder().decode(OrganizationProposal.self, from: data) }
+        catch { throw OrganizationError.invalidProposal }
+        try proposal.validate(for: request)
+        try Task.checkCancellation()
+        return proposal
+    }
+
+    private static func readResult(_ url: URL) throws -> Data {
+        // Verify the opened file itself. A missing, replaced or non-file result
+        // must not block the actor or surface a raw temporary path in the sheet.
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { throw OrganizationError.invalidProposal }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw OrganizationError.invalidProposal
+        }
+        guard info.st_size <= maximumOutput else { throw OrganizationError.outputTooLarge }
+        guard let data = try? handle.read(upToCount: maximumOutput + 1) else { throw OrganizationError.invalidProposal }
+        guard data.count <= maximumOutput else { throw OrganizationError.outputTooLarge }
+        return data
+    }
+
+    private enum Event: Sendable {
+        case directoryChanged, drained, exited(Int32), overflow, timeout, cancel
+    }
+
+    private func waitForExit(
+        _ process: Process, launcher: LaunchIdentity?, output: URL,
+        events: AsyncStream<Event>, send: AsyncStream<Event>.Continuation
+    ) async throws {
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(timeout))
+            send.yield(.timeout)
+        }
+        var resultWatch: DispatchSourceFileSystemObject?
+        var escalation: Task<Void, Error>?
+        var descendants: [LaunchIdentity] = []
+        defer {
+            deadline.cancel()
+            escalation?.cancel()
+            resultWatch?.cancel()
+        }
+
+        var failure: Error?
+        var exited = false
+        var drained = 0
+        for await event in events {
+            switch event {
+            case .directoryChanged:
+                resultWatch?.cancel()
+                resultWatch = watch(output, mask: [.extend, .write]) {
+                    if Self.isOversized(output) { send.yield(.overflow) }
+                }
+                // Cover a write that finished before the file watch was installed.
+                if Self.isOversized(output) { failure = failure ?? OrganizationError.outputTooLarge }
+            case .drained:
+                drained += 1
+            case .exited(let status):
+                exited = true
+                if status != 0 { failure = failure ?? OrganizationError.failed(status) }
+            case .overflow:
+                failure = failure ?? OrganizationError.outputTooLarge
+            case .timeout:
+                failure = failure ?? OrganizationError.timedOut
+            case .cancel:
+                failure = CancellationError()
+            }
+
+            if let failure {
+                if exited {
+                    // A launcher may exit immediately on TERM while its child
+                    // ignores it. Keep the grace period alive for that child.
+                    if descendants.contains(where: \.isCurrent) { _ = await escalation?.result }
+                    throw failure
+                }
+                if escalation == nil, process.isRunning {
+                    descendants = launcher?.verifiedDescendants() ?? []
+                    for child in descendants.reversed() { child.signalIfCurrent(SIGTERM) }
+                    let pid = process.processIdentifier
+                    if process.isRunning, pid > 1, pid != getpid() { kill(pid, SIGTERM) }
+                    escalation = Task { [descendants] in
+                        try await Task.sleep(for: .milliseconds(150))
+                        for child in descendants.reversed() { child.signalIfCurrent(SIGKILL) }
+                        if process.isRunning, pid > 1, pid != getpid() { kill(pid, SIGKILL) }
+                    }
+                }
+            } else if exited && drained == 2 {
+                return
+            }
+        }
+        throw CancellationError()
+    }
+
+    private static func isOversized(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_size > maximumOutput
+    }
+
+    private func watch(
+        _ url: URL, mask: DispatchSource.FileSystemEvent, onEvent: @escaping @Sendable () -> Void
+    ) -> DispatchSourceFileSystemObject? {
+        let fd = open(url.path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask,
+                                                               queue: .global(qos: .utility))
+        source.setEventHandler(handler: onEvent)
+        source.setCancelHandler { close(fd) }
+        source.activate()
+        return source
     }
 
     static func arguments(schema: URL, output: URL) -> [String] {
@@ -137,10 +243,55 @@ final class CodexOrganizationService {
         }
         return result
     }
+}
 
-    private func outputSize(_ url: URL) throws -> Int {
-        guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
-        return (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+/// Capture only the proven child chain of this invocation, before the launcher
+/// exits and children can be reparented. Never signal a group, name or old PID.
+private struct LaunchIdentity: Equatable, Sendable {
+    let pid: pid_t
+    private let startSeconds: UInt64
+    private let startMicros: UInt64
+    private let groupID: UInt32
+
+    init?(_ pid: pid_t, parent: pid_t? = nil) {
+        guard pid > 1, pid != getpid() else { return nil }
+        var info = proc_bsdinfo()
+        let bytes = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, bytes) == bytes,
+              info.pbi_uid == geteuid(), info.pbi_pid == pid, info.pbi_status != SZOMB,
+              info.pbi_start_tvsec > 0, parent == nil || parent == pid_t(info.pbi_ppid) else { return nil }
+        self.pid = pid
+        startSeconds = info.pbi_start_tvsec
+        startMicros = info.pbi_start_tvusec
+        groupID = info.pbi_pgid
+    }
+
+    var isCurrent: Bool { Self(pid) == self }
+
+    func signalIfCurrent(_ signal: Int32) {
+        if isCurrent { kill(pid, signal) }
+    }
+
+    func verifiedDescendants() -> [Self] {
+        let limit = 128
+        var tree = [self]
+        var index = 0
+        var ids = [pid_t](repeating: 0, count: limit)
+        while index < tree.count && tree.count <= limit {
+            let owner = tree[index]
+            index += 1
+            guard owner.isCurrent else { continue }
+            let bytes = ids.withUnsafeMutableBytes {
+                proc_listpids(UInt32(PROC_PPID_ONLY), UInt32(owner.pid), $0.baseAddress, Int32($0.count))
+            }
+            guard bytes > 0 else { continue }
+            for pid in ids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride) {
+                guard tree.count <= limit, let child = Self(pid, parent: owner.pid),
+                      child.groupID == groupID, owner.isCurrent, !tree.contains(child) else { continue }
+                tree.append(child)
+            }
+        }
+        return Array(tree.dropFirst())
     }
 }
 
@@ -150,6 +301,11 @@ private final class OutputBudget: @unchecked Sendable {
     private var count = 0
     private let limit: Int
     init(limit: Int) { self.limit = limit }
-    func consume(_ size: Int) { lock.lock(); defer { lock.unlock() }; count = min(limit + 1, count + size) }
-    var exceeded: Bool { lock.lock(); defer { lock.unlock() }; return count > limit }
+    func didExceedLimit(adding size: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard count <= limit else { return false }
+        count += size
+        return count > limit
+    }
 }

@@ -9,6 +9,16 @@ enum WorkspaceDetailTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var shortcut: Character {
+        switch self {
+        case .overview: "1"
+        case .tasks: "2"
+        case .canvas: "3"
+        case .resources: "4"
+        case .snippets: "5"
+        }
+    }
+
     static var defaultTab: WorkspaceDetailTab { .canvas }
 
     static func defaultTab(for openDestinationRaw: String) -> WorkspaceDetailTab {

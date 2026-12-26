@@ -1,5 +1,17 @@
 # MindDesk 功能回归清单
 
+[v3.5.0 更新说明](releases/v3.5.0.md#中文更新说明) · [发布前性能对照与复测方法](workspace-polish-2026-12-26.md)。历史版本的勾选保留当时验收范围。
+
+## v3.5.0
+
+- [x] 新建项目取消不落库，工作区快捷键与画布工具分开，弹窗隔离父窗口命令。
+- [x] 快速打开的追加、回删、筛选和排序与独立全量结果一致，输入法候选期间不抢回车。
+- [x] 概览直达任务分组，日期跨本地午夜更新，删除分组后撤销保留后续编辑。
+- [x] 同路径的不同工作区记录分别保留，命令执行与预填均核对目录及输入。
+- [x] 大画布平移、几何缓存、遮挡与恢复，整理草稿保留和过期内容拦截。
+- [x] 合成 Workweft 样例覆盖布局对照、唯一配对导航、临时视角及审阅窗口保护。
+- [ ] 真实 Codex 在线预览与修订、真实 Workweft 工程往返、跨机器触控板体验和整机能耗。
+
 v3.2.0 增加可选整理助手：通过本机 Codex 对所选卡片生成预览，用户确认后应用。原有终端式代理入口仍不提供。
 
 本清单覆盖本地画布与可选整理助手。未勾选条目表示尚未完成对应实机检查。
@@ -47,7 +59,7 @@ v3.2.0 增加可选整理助手：通过本机 Codex 对所选卡片生成预览
 
 ## Snippet Library
 
-- [x] Prompt、command 和 text Snippet 可创建、编辑、搜索、复制和删除。
+- [x] Prompt 和 Command 片段可创建、编辑、搜索、复制和删除。
 - [x] 保存 command 不会自动执行。
 - [x] Global 与 workspace-private Snippet 不会跨 workspace 泄漏。
 
@@ -60,7 +72,7 @@ v3.2.0 增加可选整理助手：通过本机 Codex 对所选卡片生成预览
 ## Canvas 基础交互
 
 - [x] 支持 select、drag、pan、zoom、resize、connect、drop 和 Undo。
-- [x] Resource、Snippet、Task、Web、Note 和 Frame 卡片可手动创建或放置。
+- [x] Resource、Snippet、Workspace、Web、Note 和 Frame 可在画布上放置，工作区任务通过任务面板管理。
 - [x] Canvas node open request 使用 UUID target/state machine，不复用旧 Int request。
 - [x] 打开节点前同步验证 workspace、Canvas 和 node ownership。
 - [x] render data 未准备好时 defer；确认缺失时才消费 exact request。

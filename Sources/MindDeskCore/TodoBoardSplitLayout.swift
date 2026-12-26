@@ -2,6 +2,15 @@ import Foundation
 
 /// Shared screen-space bounds for drawing and dragging the task-board divider.
 public struct TodoBoardSplitLayout: Equatable, Sendable {
+    public static func stacksColumns(width: Double, height: Double) -> Bool {
+        width < 760 && height >= 240
+    }
+
+    /// Leave room for complete/edit controls and at least one readable line of text.
+    public static func usesGroupMenu(openContentWidth: Double) -> Bool {
+        openContentWidth < 392
+    }
+
     public let availableWidth: Double
     public let minimumOpenWidth: Double
     public let maximumOpenWidth: Double
@@ -17,7 +26,8 @@ public struct TodoBoardSplitLayout: Equatable, Sendable {
     }
 
     public func openWidth(ratio: Double) -> Double {
-        clamp(availableWidth * TodoBoardColumnSplit.clampedRatio(ratio))
+        let resolved = ratio.isFinite ? ratio : TodoBoardColumnSplit.defaultRatio
+        return clamp(availableWidth * TodoBoardColumnSplit.clampedRatio(resolved))
     }
 
     public func clamp(_ width: Double) -> Double {
@@ -34,13 +44,17 @@ public struct TodoBoardSplitDragState: Sendable {
     public init() {}
 
     public mutating func update(translation: Double, displayedOpenWidth: Double, layout: TodoBoardSplitLayout) -> Double {
+        let safeWidth = displayedOpenWidth.isFinite ? displayedOpenWidth : layout.openWidth(ratio: TodoBoardColumnSplit.defaultRatio)
+        guard translation.isFinite else {
+            return layout.clamp(currentOpenWidth ?? safeWidth) / layout.availableWidth
+        }
         // A window resize changes the coordinate space, so rebase without applying
         // translation already consumed by the preceding layout.
         if let previousAvailableWidth, previousAvailableWidth != layout.availableWidth {
-            currentOpenWidth = layout.clamp(displayedOpenWidth)
+            currentOpenWidth = layout.clamp(safeWidth)
             previousTranslation = translation
         }
-        let width = layout.clamp((currentOpenWidth ?? displayedOpenWidth) + translation - previousTranslation)
+        let width = layout.clamp((currentOpenWidth ?? safeWidth) + translation - previousTranslation)
         currentOpenWidth = width
         previousTranslation = translation
         previousAvailableWidth = layout.availableWidth

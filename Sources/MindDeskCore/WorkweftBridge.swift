@@ -6,6 +6,21 @@ public struct WorkweftBridgeError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? { message }
 }
 
+/// Shared by the wire validator and the dedicated paired-canvas editor.
+public enum WorkweftCanvasLimits {
+    public static let zoom: ClosedRange<Double> = 0.15...3
+    public static let position: ClosedRange<Double> = -1_000_000...1_000_000
+    public static let width: ClosedRange<Double> = 160...2000
+    public static let height: ClosedRange<Double> = 100...1600
+    public static let titleScalars = 1...160
+    public static let bodyScalars = 10_000
+    public static let labelScalars = 160
+    public static let nodeCount = 1_000
+    public static let edgeCount = 2_000
+    public static let documentBytes = 750_000
+    public static let packageBytes = 2_500_000
+}
+
 public struct WorkweftCanvasViewport: Codable, Equatable, Sendable {
     public var x: Double
     public var y: Double
@@ -59,37 +74,48 @@ public struct WorkweftCanvasDocument: Codable, Equatable, Sendable {
     public func semanticallyEquals(_ other: Self) -> Bool { canonical == other.canonical }
     public var effectiveHiddenIDs: Set<String> {
         var hidden = Set(nodes.filter(\.hidden).map(\.id))
-        var previousCount = -1
-        while previousCount != hidden.count {
-            previousCount = hidden.count
-            for node in nodes where node.parentID.map({ hidden.contains($0) }) == true { hidden.insert(node.id) }
+        guard !hidden.isEmpty else { return [] }
+        var children: [String: [String]] = [:]
+        for node in nodes {
+            if let parent = node.parentID { children[parent, default: []].append(node.id) }
+        }
+        var pending = Array(hidden)
+        while let parent = pending.popLast() {
+            for child in children[parent, default: []] where hidden.insert(child).inserted {
+                pending.append(child)
+            }
         }
         return hidden
     }
     public func validate() throws {
         func validID(_ id: String) -> Bool { !id.isEmpty && id.unicodeScalars.count <= 160 && !id.contains(where: { $0.isNewline }) }
-        func position(_ value: Double) -> Bool { value.isFinite && abs(value) <= 1_000_000 }
-        guard schema == "WorkweftCanvasV1", nodes.count <= 1000, edges.count <= 2000,
-              position(viewport.x), position(viewport.y), viewport.zoom.isFinite, (0.15...3).contains(viewport.zoom),
+        func position(_ value: Double) -> Bool { value.isFinite && WorkweftCanvasLimits.position.contains(value) }
+        guard schema == "WorkweftCanvasV1", nodes.count <= WorkweftCanvasLimits.nodeCount, edges.count <= WorkweftCanvasLimits.edgeCount,
+              position(viewport.x), position(viewport.y), viewport.zoom.isFinite, WorkweftCanvasLimits.zoom.contains(viewport.zoom),
               Set(nodes.map(\.id)).count == nodes.count, Set(edges.map(\.id)).count == edges.count
         else { throw WorkweftBridgeError("Invalid canvas schema, size, identifiers, or viewport.") }
         let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        var validatedParents = Set<String>()
         for node in nodes {
             guard validID(node.id), ["note", "group", "task", "asset", "artifact"].contains(node.kind), position(node.x), position(node.y), node.width.isFinite, node.height.isFinite,
-                  (160...2000).contains(node.width), (100...1600).contains(node.height), node.body.unicodeScalars.count <= 10000,
-                  node.isReference ? (node.refID.map(validID) == true && node.id == node.kind + ":" + (node.refID ?? "") && node.title.isEmpty && node.body.isEmpty) : (node.refID == nil && (1...160).contains(node.title.unicodeScalars.count) && !["task:", "asset:", "artifact:"].contains(where: { node.id.hasPrefix($0) }))
+                  WorkweftCanvasLimits.width.contains(node.width), WorkweftCanvasLimits.height.contains(node.height),
+                  node.body.unicodeScalars.count <= WorkweftCanvasLimits.bodyScalars,
+                  node.isReference ? (node.refID.map(validID) == true && node.id == node.kind + ":" + (node.refID ?? "") && node.title.isEmpty && node.body.isEmpty) : (node.refID == nil && WorkweftCanvasLimits.titleScalars.contains(node.title.unicodeScalars.count) && !["task:", "asset:", "artifact:"].contains(where: { node.id.hasPrefix($0) }))
             else { throw WorkweftBridgeError("Invalid card or reference: \(node.id). Linked text belongs to Workweft.") }
+            guard !validatedParents.contains(node.id) else { continue }
             var seen: Set<String> = [node.id]
             var parent = node.parentID
             while let id = parent {
                 guard let group = byID[id], group.kind == "group", seen.insert(id).inserted else { throw WorkweftBridgeError("Invalid group hierarchy for \(node.id).") }
+                if validatedParents.contains(id) { break }
                 parent = group.parentID
             }
+            validatedParents.formUnion(seen)
         }
         for edge in edges {
-            guard validID(edge.id), byID[edge.source] != nil, byID[edge.target] != nil, edge.source != edge.target, edge.label.unicodeScalars.count <= 160 else { throw WorkweftBridgeError("Invalid canvas link: \(edge.id).") }
+            guard validID(edge.id), byID[edge.source] != nil, byID[edge.target] != nil, edge.source != edge.target, edge.label.unicodeScalars.count <= WorkweftCanvasLimits.labelScalars else { throw WorkweftBridgeError("Invalid canvas link: \(edge.id).") }
         }
-        guard try JSONEncoder().encode(self).count <= 750_000 else { throw WorkweftBridgeError("Canvas document exceeds 750 KB.") }
+        guard try JSONEncoder().encode(self).count <= WorkweftCanvasLimits.documentBytes else { throw WorkweftBridgeError("Canvas document exceeds 750 KB.") }
     }
 }
 
@@ -172,7 +198,10 @@ public enum WorkweftBridgeMerge {
             return choices[id] == .incoming ? r : l
         }
         func fields<T: Codable>(_ item: T) throws -> [String: BridgeScalar] { try JSONDecoder().decode([String: BridgeScalar].self, from: JSONEncoder().encode(item)) }
-        func combine<T: Codable>(_ b: T, _ l: T, _ r: T, prefix: String) throws -> T {
+        func combine<T: Codable & Equatable>(_ b: T, _ l: T, _ r: T, prefix: String) throws -> T {
+            // Unchanged and one-sided edits need no JSON scalar round trips.
+            if l == r || r == b { return l }
+            if l == b { return r }
             let b = try fields(b), l = try fields(l), r = try fields(r)
             var merged: [String: BridgeScalar] = [:]
             for key in Set(b.keys).union(l.keys).union(r.keys).sorted() {
@@ -200,7 +229,8 @@ public enum WorkweftBridgeMerge {
             document = choices["structure"] == .incoming ? incoming : local
         }
         let unresolved = conflicts.filter { choices[$0.id] == nil }
-        if unresolved.isEmpty { try document.validate() }
+        // The merged document was checked above. Either whole-graph fallback
+        // was validated before merging, including when it was explicitly chosen.
         guard Set(choices.keys).isSubset(of: Set(conflicts.map(\.id))) else { throw WorkweftBridgeError("Conflict choices do not belong to this preview.") }
         return .init(document: document.canonical, conflicts: conflicts, unresolved: unresolved)
     }

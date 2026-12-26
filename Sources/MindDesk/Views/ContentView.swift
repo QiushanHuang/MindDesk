@@ -107,6 +107,8 @@ private struct ManifestExportOptions {
 }
 
 struct MindDeskFocusedCommands {
+    var sheetIsOpen: Bool
+    var transferInProgress: Bool
     var newWorkspace: () -> Void
     var quickOpen: () -> Void
     var importManifest: () -> Void
@@ -118,7 +120,16 @@ private struct MindDeskFocusedCommandsKey: FocusedValueKey {
     typealias Value = MindDeskFocusedCommands
 }
 
+private struct WorkspaceTabKey: FocusedValueKey {
+    typealias Value = Binding<WorkspaceDetailTab>
+}
+
 extension FocusedValues {
+    var workspaceTab: Binding<WorkspaceDetailTab>? {
+        get { self[WorkspaceTabKey.self] }
+        set { self[WorkspaceTabKey.self] = newValue }
+    }
+
     var mindDeskCommands: MindDeskFocusedCommands? {
         get { self[MindDeskFocusedCommandsKey.self] }
         set { self[MindDeskFocusedCommandsKey.self] = newValue }
@@ -126,6 +137,7 @@ extension FocusedValues {
 }
 
 struct ContentView: View {
+    @Environment(\.taskDueDays) private var taskDays
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \WorkspaceModel.updatedAt, order: .reverse) private var workspaces: [WorkspaceModel]
     @Query(sort: \ResourcePinModel.updatedAt, order: .reverse) private var resources: [ResourcePinModel]
@@ -133,9 +145,6 @@ struct ContentView: View {
     @Query(sort: \WorkspaceTodoModel.updatedAt, order: .reverse) private var todos: [WorkspaceTodoModel]
     @Query(sort: \WorkspaceTodoGroupModel.updatedAt, order: .reverse) private var todoGroups: [WorkspaceTodoGroupModel]
     @Query private var canvases: [CanvasModel]
-    @Query private var nodes: [CanvasNodeModel]
-    @Query private var edges: [CanvasEdgeModel]
-    @Query private var aliases: [FinderAliasRecordModel]
     @AppStorage(AppPreferenceKeys.canvasDefaultZoomPercent) private var canvasDefaultZoomPercent = AppPreferenceDefaults.canvasDefaultZoomPercent
     @AppStorage(AppPreferenceKeys.startupDestination) private var startupDestinationRaw = AppPreferenceDefaults.startupDestination
     @AppStorage(AppPreferenceKeys.manifestExportScope) private var manifestExportScopeRaw = AppPreferenceDefaults.manifestExportScope
@@ -145,12 +154,15 @@ struct ContentView: View {
     @StateObject private var workspaceWindowScopeController = WorkspaceWindowScopeController()
     @State private var selection: SidebarSelection? = .home
     @State private var inspectorSelection: InspectorSelection?
-    @State private var statusMessage = "Ready"
+    @State private var status = WorkbenchStatus()
+    @State private var sheetIsOpen = false
+    @State private var importing: Task<Void, Never>?
     @State private var workspaceCanvasTabActive = false
     @State private var pinnedFoldersExpanded = true
     @State private var pinnedFilesExpanded = true
     @State private var renamingWorkspace: WorkspaceModel?
-    @State private var workspaceToDelete: WorkspaceModel?
+    @State private var isCreatingWorkspace = false
+    @State private var workspaceToDelete: WorkspaceRemovalRequest?
     @State private var renamingResource: ResourcePinModel?
     @State private var resourceRemovalRequest: ResourceRemovalRequest?
     @State private var editingSnippet: SnippetModel?
@@ -158,9 +170,8 @@ struct ContentView: View {
     @State private var pinnedFoldersDropTarget = false
     @State private var pinnedFilesDropTarget = false
     @State private var isInspectorVisible = false
-    @State private var isQuickOpenPresented = false
-    @State private var bridgeWorkspace: WorkspaceModel?
-    @State private var quickOpenRecordsSnapshot: [QuickOpenRecord] = []
+    @State private var quickOpenPresentation: QuickOpenPresentation?
+    @State private var bridgePresentation: WorkweftBridgePresentation?
     @State private var didApplyStartupDestination = false
 
     private var defaultCanvasZoom: Double {
@@ -193,6 +204,7 @@ struct ContentView: View {
     }
 
     var body: some View {
+        let pinned = PinnedResourceProjection(resources)
         NavigationSplitView {
             List(selection: $selection) {
                 Section("Workbench") {
@@ -206,7 +218,7 @@ struct ContentView: View {
 
                 Section("Pinned") {
                     DisclosureGroup(isExpanded: $pinnedFoldersExpanded) {
-                        ForEach(pinnedFolders) { resource in
+                        ForEach(pinned.folders) { resource in
                             SidebarResourceRow(
                                 resource: resource,
                                 onCopy: { copyResourcePath(resource) },
@@ -219,7 +231,7 @@ struct ContentView: View {
                         }
                     } label: {
                         HStack {
-                            Label("Pinned Folders", systemImage: "folder")
+                            Label("Folders", systemImage: "folder")
                             Spacer()
                             Button {
                                 selection = PinnedSidebarNavigationPolicy.sectionSelection(for: .folders)
@@ -228,6 +240,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .help("Open folders list")
+                            .accessibilityLabel("Open pinned folders")
                         }
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -242,7 +255,7 @@ struct ContentView: View {
                     }
 
                     DisclosureGroup(isExpanded: $pinnedFilesExpanded) {
-                        ForEach(pinnedFiles) { resource in
+                        ForEach(pinned.files) { resource in
                             SidebarResourceRow(
                                 resource: resource,
                                 onCopy: { copyResourcePath(resource) },
@@ -255,7 +268,7 @@ struct ContentView: View {
                         }
                     } label: {
                         HStack {
-                            Label("Pinned Files", systemImage: "doc")
+                            Label("Files", systemImage: "doc")
                             Spacer()
                             Button {
                                 selection = PinnedSidebarNavigationPolicy.sectionSelection(for: .files)
@@ -264,6 +277,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .help("Open files list")
+                            .accessibilityLabel("Open pinned files")
                         }
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -302,10 +316,11 @@ struct ContentView: View {
                 } label: {
                     Label("New Workspace", systemImage: "plus")
                 }
+                .help("New Workspace (⌘N)")
             }
         } detail: {
             HStack(spacing: 0) {
-                detailView
+                detailView(pinned: pinned)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if shouldShowInspector {
                     Divider()
@@ -313,14 +328,16 @@ struct ContentView: View {
                         selection: inspectorSelection,
                         resources: resources,
                         snippets: snippets,
-                        nodes: nodes,
-                        statusMessage: statusMessage
+                        onClose: { isInspectorVisible = false },
+                        onCopyResourcePath: copyResourcePath,
+                        onCopySnippet: copySnippet,
+                        onEditSnippet: { editingSnippet = $0 }
                     )
                     .frame(width: 300)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                bottomStatusArea
+                WorkbenchStatusBar(status: status)
             }
             .toolbar {
                 Button {
@@ -328,20 +345,35 @@ struct ContentView: View {
                 } label: {
                     Label("Quick Open", systemImage: "magnifyingglass")
                 }
-                Button {
-                    exportManifest()
+                .help("Quick Open (⌘K)")
+                Menu {
+                    Button(action: importManifest) {
+                        Label("Import Manifest…", systemImage: "square.and.arrow.down")
+                    }
+                    Button(action: exportManifest) {
+                        Label("Export Manifest…", systemImage: "square.and.arrow.up")
+                    }
+                    if let workspace = selectedBridgeWorkspace {
+                        Divider()
+                        Button {
+                            bridgePresentation = WorkweftBridgePresentation(workspace: workspace)
+                        } label: {
+                            Label("Workweft Canvas Bridge…", systemImage: "arrow.left.arrow.right")
+                        }
+                    }
                 } label: {
-                    Label("Export", systemImage: "square.and.arrow.up")
+                    Text("Import & Export")
                 }
-                Button {
-                    importManifest()
-                } label: {
-                    Label("Import", systemImage: "square.and.arrow.down")
-                }
-                Button {
-                    isInspectorVisible.toggle()
-                } label: {
-                    Label(isInspectorVisible ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.right")
+                .accessibilityLabel("Import & Export")
+                .help("Import or export a manifest, or open the Workweft bridge")
+                .disabled(status.isTransferring)
+                if !workspaceCanvasTabActive || isInspectorVisible {
+                    Button {
+                        isInspectorVisible.toggle()
+                    } label: {
+                        Label(isInspectorVisible ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.right")
+                    }
+                    .help(isInspectorVisible ? "Hide Inspector" : "Show Inspector")
                 }
             }
             .navigationTitle(detailNavigationTitle)
@@ -357,9 +389,13 @@ struct ContentView: View {
                 applyStartupDestinationIfNeeded()
             }
             .onChange(of: selection) { _, newValue in
-                if case .workspace = newValue {
-                    return
+                if case let .resource(id) = newValue {
+                    inspectorSelection = .resource(id)
+                } else if newValue != .snippets || inspectorSelection?.isSnippet != true {
+                    inspectorSelection = nil
+                    isInspectorVisible = false
                 }
+                if case .workspace = newValue { return }
                 workspaceCanvasTabActive = false
             }
             .onChange(of: primaryCanvasSceneObservation, initial: true) {
@@ -368,34 +404,49 @@ struct ContentView: View {
                 workspaceWindowScopeController.reducePrimaryCanvasSceneObservation(
                     from: previous,
                     to: current,
-                    store: .live(container: modelContext.container),
+                    store: .live(container: modelContext.container, initialZoom: defaultCanvasZoom),
                     onTerminalOutcome: handlePrimaryCanvasTerminalOutcome
                 )
             }
         }
+        .onDisappear { importing?.cancel() }
+        .sheet(isPresented: $isCreatingWorkspace) {
+            WorkspaceRenameSheet(suggestedTitle: WorkspaceDraft.suggestedTitle(in: workspaces), create: createWorkspace)
+        }
         .sheet(item: $renamingWorkspace) { workspace in
             WorkspaceRenameSheet(workspace: workspace) {
-                saveWorkspaceRename(workspace)
+                try saveWorkspaceRename(workspace)
             }
         }
         .sheet(item: $renamingResource) { resource in
             ResourceRenameSheet(resource: resource) {
-                saveResourceRename(resource)
+                try saveResourceRename(resource)
             }
         }
         .sheet(item: $editingSnippet) { snippet in
             SnippetEditor(snippet: snippet, scope: snippet.scope, workspaceId: snippet.workspaceId, resources: resources) { draft in
-                saveSnippet(snippet, draft: draft)
+                try saveSnippet(snippet, draft: draft)
             }
         }
-        .sheet(item: $bridgeWorkspace) { workspace in
-            WorkweftBridgeSheet(workspace: workspace)
+        .onOpenURL { url in
+            do {
+                let request = try WorkweftNavigation(url: url)
+                try WorkweftBridgePresentation.requireAvailable(
+                    current: bridgePresentation, sheetIsOpen: sheetIsOpen, transferInProgress: status.isTransferring
+                )
+                let target = try WorkweftBridgeService.navigationTarget(request, context: modelContext)
+                guard let workspace = workspaces.first(where: { $0.id == request.workspaceID }) else {
+                    throw WorkweftBridgeError("The paired workspace is missing.")
+                }
+                bridgePresentation = WorkweftBridgePresentation(workspace: workspace, navigationTarget: target)
+            } catch { setStatus(error.localizedDescription) }
         }
-        .sheet(isPresented: $isQuickOpenPresented, onDismiss: {
-            quickOpenRecordsSnapshot = QuickOpenSnapshotLifecyclePolicy.recordsAfterDismiss()
-        }) {
+        .sheet(item: $bridgePresentation) { presentation in
+            WorkweftBridgeSheet(workspace: presentation.workspace, navigationTarget: presentation.navigationTarget)
+        }
+        .sheet(item: $quickOpenPresentation) { presentation in
             QuickOpenPanel(
-                records: quickOpenRecordsSnapshot,
+                records: presentation.records,
                 onOpen: openQuickOpenRecord
             )
         }
@@ -414,7 +465,7 @@ struct ContentView: View {
             }
         } message: {
             if let workspaceToDelete {
-                Text(workspaceDeletionImpactMessage(for: workspaceToDelete))
+                Text(workspaceToDelete.message)
             }
         }
         .alert("Remove source metadata?", isPresented: Binding(
@@ -453,13 +504,16 @@ struct ContentView: View {
                 Text("This removes \(snippetToDelete.title), related canvas snippet cards, and MindDesk alias metadata. Finder files and folders are not deleted, renamed, or moved.")
             }
         }
-        .focusedValue(\.mindDeskCommands, MindDeskFocusedCommands(
+        .background(WorkbenchSheetObserver(isOpen: $sheetIsOpen))
+        .focusedSceneValue(\.mindDeskCommands, MindDeskFocusedCommands(
+            sheetIsOpen: sheetIsOpen,
+            transferInProgress: status.isTransferring,
             newWorkspace: addWorkspace,
             quickOpen: openQuickOpen,
             importManifest: importManifest,
             exportManifest: exportManifest,
             workweftBridge: selectedBridgeWorkspace.map { workspace in
-                { bridgeWorkspace = workspace }
+                { bridgePresentation = WorkweftBridgePresentation(workspace: workspace) }
             }
         ))
     }
@@ -493,110 +547,75 @@ struct ContentView: View {
     }
 
     private var orderedWorkspaces: [WorkspaceModel] {
-        let records = workspaces.map {
-            WorkspaceSidebarOrderRecord(id: $0.id, isPinned: $0.isPinned, sortIndex: $0.sortIndex, updatedAt: $0.updatedAt)
-        }
-        let orderedIds = WorkspaceSidebarOrdering.ordered(records).map(\.id)
-        let rankById = Dictionary(uniqueKeysWithValues: orderedIds.enumerated().map { ($0.element, $0.offset) })
-        return workspaces.sorted {
-            (rankById[$0.id] ?? Int.max) < (rankById[$1.id] ?? Int.max)
-        }
-    }
-
-    private var pinnedFolders: [ResourcePinModel] {
-        orderedResources.filter { $0.isPinned && $0.targetType == .folder }
-    }
-
-    private var pinnedFiles: [ResourcePinModel] {
-        orderedResources.filter { $0.isPinned && $0.targetType == .file }
-    }
-
-    private var orderedResources: [ResourcePinModel] {
-        resources.sorted {
-            if $0.sortIndex != $1.sortIndex {
-                return $0.sortIndex < $1.sortIndex
-            }
-            if $0.updatedAt != $1.updatedAt {
-                return $0.updatedAt > $1.updatedAt
-            }
-            let nameComparison = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
-            if nameComparison != .orderedSame {
-                return nameComparison == .orderedAscending
-            }
-            return $0.id < $1.id
-        }
-    }
-
-    private var bottomStatusArea: some View {
-        HStack {
-            Text(statusMessage)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 2)
-        .background(.bar)
+        WorkspaceSidebarProjection.ordered(workspaces)
     }
 
     private var quickOpenRecords: [QuickOpenRecord] {
-        let workspaceTitleByID = Dictionary(
-            workspaces.map { ($0.id, $0.title) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let workspaceRecords = orderedWorkspaces.map {
-            QuickOpenRecord(
-                id: "workspace:\($0.id)",
-                kind: .workspace,
-                title: $0.title,
-                subtitle: $0.details,
-                location: "Workspace"
+        get throws {
+            let nodes = try modelContext.fetch(CanvasRecordScope.searchableNodes)
+            let aliases = try modelContext.fetch(FetchDescriptor<FinderAliasRecordModel>(
+                predicate: #Predicate { $0.sourceObjectType == "resourcePin" }
+            ))
+            let workspaceTitleByID = Dictionary(
+                workspaces.map { ($0.id, $0.title) },
+                uniquingKeysWith: { first, _ in first }
             )
-        }
-        let resourceRelationshipTermsByResourceID = resourceRelatedSearchTermsByID()
-        let resourceRecords = orderedResources.map {
-            QuickOpenRecord(
-                id: "resource:\($0.id)",
-                kind: .resource,
-                title: $0.displayName,
-                subtitle: $0.displayPath,
-                location: QuickOpenLocationText.resourceLocation(
-                    scopeRaw: $0.scopeRaw,
-                    workspaceId: $0.workspaceId,
-                    workspaceTitleByID: workspaceTitleByID
-                ),
-                relatedSearchTerms: resourceRelationshipTermsByResourceID[$0.id] ?? []
-            )
-        }
-        let snippetRecords = snippets.sorted {
-            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
-            let titleComparison = $0.title.localizedCaseInsensitiveCompare($1.title)
-            if titleComparison != .orderedSame { return titleComparison == .orderedAscending }
-            return $0.id < $1.id
-        }.map {
-            QuickOpenRecord(
-                id: "snippet:\($0.id)",
-                kind: .snippet,
-                title: $0.title,
-                subtitle: $0.details,
-                location: QuickOpenLocationText.resourceLocation(
-                    scopeRaw: $0.scopeRaw,
-                    workspaceId: $0.workspaceId,
-                    workspaceTitleByID: workspaceTitleByID
+            let workspaceRecords = orderedWorkspaces.map {
+                QuickOpenRecord(
+                    id: "workspace:\($0.id)",
+                    kind: .workspace,
+                    title: $0.title,
+                    subtitle: $0.details,
+                    location: "Workspace"
                 )
+            }
+            let resourceRelationshipTermsByResourceID = QuickOpenRelationships.terms(
+                nodes: nodes, todos: todos, snippets: snippets, aliases: aliases
+            )
+            let resourceRecords = ResourceListOrderingPolicy.ordered(resources).map {
+                QuickOpenRecord(
+                    id: "resource:\($0.id)",
+                    kind: .resource,
+                    title: $0.displayName,
+                    subtitle: $0.displayPath,
+                    location: QuickOpenLocationText.resourceLocation(
+                        scopeRaw: $0.scopeRaw,
+                        workspaceId: $0.workspaceId,
+                        workspaceTitleByID: workspaceTitleByID
+                    ),
+                    relatedSearchTerms: resourceRelationshipTermsByResourceID[$0.id] ?? []
+                )
+            }
+            let snippetRecords = snippets.map { snippet in
+                let record = QuickOpenRecord(
+                    id: "snippet:\(snippet.id)",
+                    kind: .snippet,
+                    title: snippet.title,
+                    subtitle: snippet.details,
+                    location: QuickOpenLocationText.resourceLocation(
+                        scopeRaw: snippet.scopeRaw,
+                        workspaceId: snippet.workspaceId,
+                        workspaceTitleByID: workspaceTitleByID
+                    )
+                )
+                return (date: snippet.updatedAt, item: record)
+            }.sorted {
+                if $0.date != $1.date { return $0.date > $1.date }
+                let byTitle = $0.item.title.localizedCaseInsensitiveCompare($1.item.title)
+                return byTitle != .orderedSame ? byTitle == .orderedAscending : $0.item.id < $1.item.id
+            }.map(\.item)
+            let webCardRecords = QuickOpenWebCardRecordPolicy.records(
+                workspaces: workspaces,
+                canvases: canvases,
+                nodes: nodes
+            )
+            return QuickOpenCatalogOrdering.emptyQueryRecords(
+                workspaces: workspaceRecords,
+                resources: resourceRecords,
+                snippets: snippetRecords,
+                webCards: webCardRecords
             )
         }
-        let webCardRecords = QuickOpenWebCardRecordPolicy.records(
-            workspaces: workspaces,
-            canvases: canvases,
-            nodes: nodes
-        )
-        return QuickOpenCatalogOrdering.emptyQueryRecords(
-            workspaces: workspaceRecords,
-            resources: resourceRecords,
-            snippets: snippetRecords,
-            webCards: webCardRecords
-        )
     }
 
     private func applyStartupDestinationIfNeeded() {
@@ -636,66 +655,76 @@ struct ContentView: View {
         HomeRecentWorkspacePresentationPolicy.orderedWorkspaces(workspaces)
     }
 
-    private var homeWorkspaceBriefsByID: [String: WorkspaceReentryBrief] {
+    private func homeWorkspaceBriefs(
+        for workspaces: [WorkspaceModel], nodes: [CanvasNodeModel], edges: [CanvasEdgeModel]
+    ) -> [String: WorkspaceReentryBrief] {
         WorkspaceReentryBriefMapper.briefsByWorkspaceID(
-            workspaces: Array(recentWorkspaces.prefix(6)),
+            workspaces: workspaces,
             resources: resources,
             snippets: snippets,
             todos: todos,
             canvases: canvases,
             nodes: nodes,
             edges: edges,
-            now: Date()
+            now: taskDays.today
         )
     }
 
     @ViewBuilder
-    private var detailView: some View {
+    private func detailView(pinned: PinnedResourceProjection) -> some View {
         switch selection ?? .home {
         case .home:
-            HomeView(
-                workspaces: recentWorkspaces,
-                workspaceBriefsByID: homeWorkspaceBriefsByID,
-                resources: orderedResources.filter(\.isPinned),
-                snippets: snippets,
-                onSelectWorkspace: { selection = .workspace($0.id) },
-                onSelectResource: { selection = .resource($0.id) },
-                onOpenResource: { openResource($0) },
-                onCopyResourcePath: { copyResourcePath($0) },
-                onInspectResource: {
-                    showInspector(.resource($0.id))
-                    setStatus("Showing info for \($0.displayName)")
-                },
-                onCopySnippet: copySnippet,
-                onEditSnippet: { editingSnippet = $0 },
-                onDeleteSnippet: { snippetToDelete = $0 },
-                onInspectSnippet: { showInspector(.snippet($0.id)) },
-                onCreateWorkspace: addWorkspace,
-                onShowResources: { selection = .global },
-                onShowSnippets: { selection = .snippets }
-            )
+            let recent = recentWorkspaces
+            let ids = CanvasRecordScope.nativeIDs(in: canvases, workspaceIDs: Set(recent.map(\.id)))
+            VisibleCanvasGraph(ids: ids) { nodes, edges in
+                HomeView(
+                    workspaces: recent,
+                    workspaceBriefsByID: homeWorkspaceBriefs(for: recent, nodes: nodes, edges: edges),
+                    resources: pinned.all,
+                    snippets: snippets,
+                    onSelectWorkspace: { selection = .workspace($0.id) },
+                    onSelectResource: { selection = .resource($0.id) },
+                    onOpenResource: { openResource($0) },
+                    onCopyResourcePath: { copyResourcePath($0) },
+                    onInspectResource: {
+                        showInspector(.resource($0.id))
+                        setStatus("Showing info for \($0.displayName)")
+                    },
+                    onCopySnippet: copySnippet,
+                    onEditSnippet: { editingSnippet = $0 },
+                    onDeleteSnippet: { snippetToDelete = $0 },
+                    onInspectSnippet: { showInspector(.snippet($0.id)) },
+                    onCreateWorkspace: addWorkspace,
+                    onShowResources: { selection = .global },
+                    onShowSnippets: { selection = .snippets },
+                    onReconnectResource: { ResourceReauthorizationService.chooseReplacement(for: $0, in: modelContext, onStatus: setStatus) }
+                )
+            }
         case .global:
-            GlobalLibraryView(
-                title: "Global Library",
-                resources: resources,
-                knownResources: resources,
-                workspaces: workspaces,
-                canvases: canvases,
-                nodes: nodes,
-                snippets: snippets.filter { $0.scope == .global },
-                onSelectResource: { selection = .resource($0.id) },
-                onStatus: setStatus,
-                onInspect: showInspector,
-                onRemove: beginResourceRemoval,
-                onEditSnippet: { editingSnippet = $0 },
-                onDeleteSnippet: { snippetToDelete = $0 },
-                onSelectWorkspace: { selection = .workspace($0) },
-                clipboardService: clipboardService
-            )
+            ResourceLinks { nodes in
+                GlobalLibraryView(
+                    title: "Global Library",
+                    resources: resources,
+                    knownResources: resources,
+                    workspaces: workspaces,
+                    canvases: canvases,
+                    nodes: nodes,
+                    snippets: snippets,
+                    todos: todos,
+                    onSelectResource: { selection = .resource($0.id) },
+                    onStatus: setStatus,
+                    onInspect: showInspector,
+                    onRemove: beginResourceRemoval,
+                    onEditSnippet: { editingSnippet = $0 },
+                    onDeleteSnippet: { snippetToDelete = $0 },
+                    onSelectWorkspace: { selection = .workspace($0) },
+                    clipboardService: clipboardService
+                )
+            }
         case .pinnedFolders:
             ResourceListView(
                 title: "Pinned Folders",
-                resources: pinnedFolders,
+                resources: pinned.folders,
                 knownResources: resources,
                 scope: .global,
                 workspaceId: nil,
@@ -711,7 +740,7 @@ struct ContentView: View {
         case .pinnedFiles:
             ResourceListView(
                 title: "Pinned Files",
-                resources: pinnedFiles,
+                resources: pinned.files,
                 knownResources: resources,
                 scope: .global,
                 workspaceId: nil,
@@ -733,9 +762,6 @@ struct ContentView: View {
                     onRemove: beginResourceRemoval,
                     clipboardService: clipboardService
                 )
-                .onAppear {
-                    showInspector(.resource(resource.id))
-                }
             } else {
                 ContentUnavailableView("Pinned item missing", systemImage: "questionmark.folder")
             }
@@ -761,35 +787,25 @@ struct ContentView: View {
                     workspaceWindowScopeController: self.workspaceWindowScopeController,
                     workspace: workspace,
                     canvasNodeTarget: workspaceWindowScopeController.activeCanvasNodeTarget,
-                    reentryBrief: WorkspaceReentryBriefMapper.brief(
-                        for: workspace,
-                        resources: resources,
-                        snippets: snippets,
-                        todos: todos,
-                        canvases: canvases,
-                        nodes: nodes,
-                        edges: edges,
-                        now: Date()
-                    ),
                     workspaces: workspaces,
                     resources: resources,
                     snippets: snippets,
                     todos: todos,
                     todoGroups: todoGroups,
                     canvases: canvases,
-                    nodes: nodes,
-                    edges: edges,
                     onStatus: setStatus,
                     onInspect: showInspector,
                     onCanvasTabActiveChange: setWorkspaceCanvasTabActive,
                     onRenameWorkspace: { renamingWorkspace = $0 },
-                    onDeleteWorkspace: { workspaceToDelete = $0 },
+                    onDeleteWorkspace: beginWorkspaceRemoval,
                     onToggleWorkspacePinned: { toggleWorkspacePinned($0) },
                     onRemoveResource: beginResourceRemoval,
                     onEditSnippet: { editingSnippet = $0 },
                     onDeleteSnippet: { snippetToDelete = $0 },
                     onSelectWorkspace: { selection = .workspace($0) },
                     onRetryPrimaryCanvas: retryPrimaryCanvas,
+                    onPreviewResource: { selection = .resource($0.id) },
+                    onCopySnippet: copySnippet,
                     clipboardService: clipboardService
                 )
             } else {
@@ -813,7 +829,7 @@ struct ContentView: View {
         }
         _ = workspaceWindowScopeController.retryPrimaryCanvasResolution(
             fingerprint: fingerprint,
-            store: .live(container: modelContext.container),
+            store: .live(container: modelContext.container, initialZoom: defaultCanvasZoom),
             onTerminalOutcome: handlePrimaryCanvasTerminalOutcome
         )
     }
@@ -849,17 +865,21 @@ struct ContentView: View {
         .disabled(!canMoveWorkspace(workspace, direction: .down))
         Divider()
         Button(WorkspaceContextMenuPresentationPolicy.deleteMetadataTitle, role: .destructive) {
-            workspaceToDelete = workspace
+            beginWorkspaceRemoval(workspace)
         }
     }
 
     @ViewBuilder
     private func resourceContextMenu(for resource: ResourcePinModel) -> some View {
-        Button("Open in Finder") {
-            openResource(resource)
-        }
-        Button("Reveal in Finder") {
-            revealResource(resource)
+        if resource.needsReconnect {
+            Button("Reconnect…") {
+                ResourceReauthorizationService.chooseReplacement(for: resource, in: modelContext, onStatus: setStatus)
+            }
+        } else {
+            if resource.targetType == .folder {
+                Button("Open in Finder") { openResource(resource) }
+            }
+            Button("Reveal in Finder") { revealResource(resource) }
         }
         Button("Copy Full Path") {
             copyResourcePath(resource)
@@ -924,26 +944,31 @@ struct ContentView: View {
     }
 
     private func addWorkspace() {
-        let nextIndex = (orderedWorkspaces.map(\.sortIndex).max() ?? -1) + 1
-        let workspace = WorkspaceModel(title: "New Workspace", details: "", sortIndex: nextIndex)
-        modelContext.insert(workspace)
+        isCreatingWorkspace = true
+    }
+
+    private func createWorkspace(_ draft: WorkspaceDraft) throws {
         do {
-            try modelContext.save()
+            let workspace = try draft.create(in: modelContext, alongside: workspaces)
             selection = .workspace(workspace.id)
             setStatus("Created workspace: \(workspace.title)")
         } catch {
-            modelContext.rollback()
             setStatus(error.localizedDescription)
+            throw error
         }
     }
 
     private func setStatus(_ message: String) {
-        statusMessage = message
+        status.message = message
     }
 
     private func openQuickOpen() {
-        quickOpenRecordsSnapshot = quickOpenRecords
-        isQuickOpenPresented = true
+        guard quickOpenPresentation == nil else { return }
+        do {
+            quickOpenPresentation = try QuickOpenPresentation(records: quickOpenRecords)
+        } catch {
+            setStatus("Couldn’t load Quick Open. Try again.")
+        }
     }
 
     private func openQuickOpenRecord(_ record: QuickOpenRecord) {
@@ -954,6 +979,15 @@ struct ContentView: View {
             }
             setStatus(action.statusMessage)
         } else {
+            let nodeID = QuickOpenRecordPayloadPolicy.payloadID(from: record)
+            let nodes: [CanvasNodeModel]
+            do {
+                nodes = try modelContext.fetch(FetchDescriptor(predicate: #Predicate { $0.id == nodeID }))
+            } catch {
+                workspaceWindowScopeController.clearCanvasNodeOpenFlow()
+                setStatus("Couldn’t check this web page card. Try again.")
+                return
+            }
             let action = QuickOpenWebCardOpenActionPolicy.action(
                 for: QuickOpenWebCardDeepLinkPolicy.result(
                     for: record,
@@ -987,16 +1021,15 @@ struct ContentView: View {
                     .startPrimaryCanvasResolutionForActiveCanvasNodeTarget(
                         for: focus,
                         fingerprint: fingerprint,
-                        store: .live(container: modelContext.container),
+                        store: .live(container: modelContext.container, initialZoom: defaultCanvasZoom),
                         onTerminalOutcome: handlePrimaryCanvasTerminalOutcome
                     )
             }
             setStatus(action.statusMessage)
         }
-        isQuickOpenPresented = false
     }
 
-    private func saveWorkspaceRename(_ workspace: WorkspaceModel) {
+    private func saveWorkspaceRename(_ workspace: WorkspaceModel) throws {
         do {
             let trimmedTitle = workspace.title.trimmingCharacters(in: .whitespacesAndNewlines)
             workspace.title = trimmedTitle.isEmpty ? "Untitled Workspace" : trimmedTitle
@@ -1006,10 +1039,11 @@ struct ContentView: View {
         } catch {
             modelContext.rollback()
             setStatus(error.localizedDescription)
+            throw error
         }
     }
 
-    private func saveResourceRename(_ resource: ResourcePinModel) {
+    private func saveResourceRename(_ resource: ResourcePinModel) throws {
         do {
             resource.updatedAt = .now
             try modelContext.save()
@@ -1017,6 +1051,7 @@ struct ContentView: View {
         } catch {
             modelContext.rollback()
             setStatus(error.localizedDescription)
+            throw error
         }
     }
 
@@ -1033,7 +1068,7 @@ struct ContentView: View {
         }
     }
 
-    private func saveSnippet(_ snippet: SnippetModel, draft: SnippetEditorDraft) {
+    private func saveSnippet(_ snippet: SnippetModel, draft: SnippetEditorDraft) throws {
         do {
             snippet.workspaceId = draft.scope == .workspace ? draft.workspaceId : nil
             snippet.title = draft.title
@@ -1050,6 +1085,7 @@ struct ContentView: View {
         } catch {
             modelContext.rollback()
             setStatus(error.localizedDescription)
+            throw error
         }
     }
 
@@ -1059,7 +1095,8 @@ struct ContentView: View {
         if workspace.isPinned {
             workspace.sortIndex = 0
         } else {
-            workspace.sortIndex = (orderedWorkspaces.filter { !$0.isPinned }.map(\.sortIndex).max() ?? -1) + 1
+            let maximum = workspaces.lazy.filter { !$0.isPinned }.map(\.sortIndex).max() ?? -1
+            workspace.sortIndex = maximum == Int.max ? maximum : maximum + 1
         }
         renumberWorkspaceSection(isPinned: workspace.isPinned)
         do {
@@ -1080,11 +1117,7 @@ struct ContentView: View {
         let peers = orderedWorkspaces.filter { $0.isPinned == workspace.isPinned }
         let movedIds = WorkspaceSidebarOrdering.movedIDs(peers.map(\.id), moving: workspace.id, direction: direction)
         guard movedIds != peers.map(\.id) else { return }
-        for (index, id) in movedIds.enumerated() {
-            guard let peer = workspaces.first(where: { $0.id == id }) else { continue }
-            peer.sortIndex = index
-            peer.updatedAt = .now
-        }
+        WorkspaceSidebarProjection.applyOrder(movedIds, to: peers)
         do {
             try modelContext.save()
             setStatus("Reordered workspace: \(workspace.title)")
@@ -1104,16 +1137,7 @@ struct ContentView: View {
             return
         }
 
-        let now = Date.now
-        let orderedPinnedIds = movedIds.filter { id in
-            workspaces.first(where: { $0.id == id })?.isPinned == true
-        }
-        let unpinnedIds = movedIds.filter { id in
-            workspaces.first(where: { $0.id == id })?.isPinned == false
-        }
-        renumberWorkspaces(ids: orderedPinnedIds, now: now)
-        renumberWorkspaces(ids: unpinnedIds, now: now)
-
+        WorkspaceSidebarProjection.applyOrder(movedIds, to: workspaces)
         do {
             try modelContext.save()
             setStatus("Reordered workspaces")
@@ -1123,128 +1147,76 @@ struct ContentView: View {
         }
     }
 
-    private func renumberWorkspaces(ids: [String], now: Date) {
-        for (index, id) in ids.enumerated() {
-            guard let workspace = workspaces.first(where: { $0.id == id }) else { continue }
-            workspace.sortIndex = index
-            workspace.updatedAt = now
-        }
-    }
-
     private func renumberWorkspaceSection(isPinned: Bool) {
         let peers = orderedWorkspaces.filter { $0.isPinned == isPinned }
-        for (index, workspace) in peers.enumerated() {
+        for (index, workspace) in peers.enumerated() where workspace.sortIndex != index {
             workspace.sortIndex = index
         }
     }
 
-    private func workspaceDeletionImpactMessage(for workspace: WorkspaceModel) -> String {
-        let workspaceCanvases = canvases.filter { $0.workspaceId == workspace.id }
-        let workspaceResources = resources.filter { $0.scope == .workspace && $0.workspaceId == workspace.id }
-        let workspaceSnippets = snippets.filter { $0.scope == .workspace && $0.workspaceId == workspace.id }
-        let resourceIds = Set(workspaceResources.map(\.id))
-        let snippetIds = Set(workspaceSnippets.map(\.id))
-        let deletionPlan = workspaceDeletionPlan(for: workspace)
-        let aliasCount = aliases.filter {
-            ($0.sourceObjectType == "resourcePin" && resourceIds.contains($0.sourceObjectId)) ||
-                ($0.sourceObjectType == "snippet" && snippetIds.contains($0.sourceObjectId))
-        }.count
-        let todoCount = todos.filter { $0.workspaceId == workspace.id }.count
-        let todoGroupCount = todoGroups.filter { $0.workspaceId == workspace.id }.count
-
-        return WorkspaceDeletionImpactMessagePolicy.message(
-            workspaceTitle: workspace.title,
-            workspacePinCount: workspaceResources.count,
-            workspaceSnippetCount: workspaceSnippets.count,
-            canvasMapCount: workspaceCanvases.count,
-            deletionPlan: deletionPlan,
-            aliasRecordCount: aliasCount,
-            todoGroupCount: todoGroupCount,
-            todoCount: todoCount
-        )
+    private func removalRequest(for workspace: WorkspaceModel, graph: WorkbenchGraph) -> WorkspaceRemovalRequest {
+        WorkspaceRemovalRequest(workspace: workspace, graph: graph, canvases: canvases, resources: resources,
+                                snippets: snippets, todos: todos, groups: todoGroups)
     }
 
-    private func workspaceDeletionPlan(for workspace: WorkspaceModel) -> WorkspaceDeletionPlan {
-        let workspaceResources = resources.filter { $0.scope == .workspace && $0.workspaceId == workspace.id }
-        let workspaceSnippets = snippets.filter { $0.scope == .workspace && $0.workspaceId == workspace.id }
-        return WorkspaceDeletionPolicy.plan(
-            workspaceId: workspace.id,
-            canvases: canvases.map { WorkspaceDeletionCanvasRecord(id: $0.id, workspaceId: $0.workspaceId) },
-            nodes: nodes.map {
-                WorkspaceDeletionNodeRecord(
-                    id: $0.id,
-                    canvasId: $0.canvasId,
-                    objectType: $0.objectType,
-                    objectId: $0.objectId
-                )
-            },
-            edges: edges.map {
-                WorkspaceDeletionEdgeRecord(
-                    id: $0.id,
-                    canvasId: $0.canvasId,
-                    sourceNodeId: $0.sourceNodeId,
-                    targetNodeId: $0.targetNodeId
-                )
-            },
-            snippets: snippets.map {
-                WorkspaceDeletionSnippetRecord(id: $0.id, workingDirectoryRef: $0.workingDirectoryRef)
-            },
-            resourceIds: Set(workspaceResources.map(\.id)),
-            snippetIds: Set(workspaceSnippets.map(\.id))
-        )
-    }
-
-    private func deleteWorkspace(_ workspace: WorkspaceModel) {
+    private func beginWorkspaceRemoval(_ workspace: WorkspaceModel) {
         do {
-            let workspaceCanvases = canvases.filter { $0.workspaceId == workspace.id }
-            let workspaceResources = resources.filter { $0.scope == .workspace && $0.workspaceId == workspace.id }
-            let workspaceSnippets = snippets.filter { $0.scope == .workspace && $0.workspaceId == workspace.id }
-            let workspaceTodos = todos.filter { $0.workspaceId == workspace.id }
-            let workspaceTodoGroups = todoGroups.filter { $0.workspaceId == workspace.id }
-            let deletedResourceIds = Set(workspaceResources.map(\.id))
-            let deletedSnippetIds = Set(workspaceSnippets.map(\.id))
-            let deletionPlan = workspaceDeletionPlan(for: workspace)
+            workspaceToDelete = try removalRequest(for: workspace, graph: WorkbenchGraph(context: modelContext))
+        } catch {
+            setStatus("Couldn’t check the workspace’s links. No records were removed.")
+        }
+    }
+
+    private func deleteWorkspace(_ request: WorkspaceRemovalRequest) {
+        let workspaceID = request.id
+        let orderedWorkspaceIDs = orderedWorkspaces.map(\.id)
+        do {
+            let graph = try WorkbenchGraph(context: modelContext)
+            guard let workspace = workspaces.first(where: { $0.id == request.id }),
+                  removalRequest(for: workspace, graph: graph) == request else {
+                setStatus("The workspace or its links changed. Review the removal again.")
+                return
+            }
+            let deletionPlan = request.plan
             let nodeIds = Set(deletionPlan.nodeIds)
             let edgeIds = Set(deletionPlan.edgeIds)
             let snippetIdsClearingWorkingDirectory = Set(deletionPlan.snippetIdsClearingWorkingDirectory)
             let now = Date.now
 
-            for edge in edges where edgeIds.contains(edge.id) {
+            for edge in graph.edges where edgeIds.contains(edge.id) {
                 modelContext.delete(edge)
             }
-            for node in nodes where nodeIds.contains(node.id) {
+            for node in graph.nodes where nodeIds.contains(node.id) {
                 modelContext.delete(node)
             }
-            for canvas in workspaceCanvases {
+            for canvas in canvases where request.canvasIDs.contains(canvas.id) {
                 modelContext.delete(canvas)
             }
-            for alias in aliases where
-                (alias.sourceObjectType == "resourcePin" && deletedResourceIds.contains(alias.sourceObjectId)) ||
-                (alias.sourceObjectType == "snippet" && deletedSnippetIds.contains(alias.sourceObjectId)) {
+            for alias in graph.aliases where request.aliasIDs.contains(alias.id) {
                 alias.status = .missing
             }
             for snippet in snippets where snippetIdsClearingWorkingDirectory.contains(snippet.id) {
                 snippet.workingDirectoryRef = nil
                 snippet.updatedAt = now
             }
-            for resource in workspaceResources {
+            for resource in resources where request.resourceIDs.contains(resource.id) {
                 modelContext.delete(resource)
             }
-            for snippet in workspaceSnippets {
+            for snippet in snippets where request.snippetIDs.contains(snippet.id) {
                 modelContext.delete(snippet)
             }
-            for todo in workspaceTodos {
+            for todo in todos where request.taskIDs.contains(todo.id) {
                 modelContext.delete(todo)
             }
-            for group in workspaceTodoGroups {
+            for group in todoGroups where request.groupIDs.contains(group.id) {
                 modelContext.delete(group)
             }
             modelContext.delete(workspace)
             try modelContext.save()
             selection = WorkspaceSidebarSelectionPolicy.selectionAfterDeletingWorkspace(
                 currentSelection: selection,
-                deletedWorkspaceID: workspace.id,
-                orderedWorkspaceIDs: orderedWorkspaces.map(\.id)
+                deletedWorkspaceID: workspaceID,
+                orderedWorkspaceIDs: orderedWorkspaceIDs
             )
             inspectorSelection = nil
             workspaceCanvasTabActive = false
@@ -1259,7 +1231,12 @@ struct ContentView: View {
     }
 
     private func openResource(_ resource: ResourcePinModel) {
-        performResource(resource, actionName: "Opened in Finder") { url in
+        guard !resource.needsReconnect else {
+            selection = .resource(resource.id)
+            setStatus("Reconnect this resource to open it in Finder.")
+            return
+        }
+        performResource(resource, actionName: resource.targetType == .folder ? "Opened in Finder" : "Revealed in Finder") { url in
             switch ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw) {
             case .open:
                 try FinderService().open(url)
@@ -1282,51 +1259,41 @@ struct ContentView: View {
     }
 
     private func performResource(_ resource: ResourcePinModel, actionName: String, action: (URL) throws -> Void) {
-        let bookmarkService = BookmarkService()
-        do {
-            let resolved = try bookmarkService.resolveAuthorizedBookmark(
-                resource.securityScopedBookmarkData,
-                fallbackPath: resource.lastResolvedPath,
-                statusRaw: resource.statusRaw
-            )
-            try bookmarkService.access(resolved.url) {
-                try action(resolved.url)
-            }
-            resource.lastResolvedPath = resolved.url.path
-            resource.displayPath = resolved.url.path
-            resource.status = .available
-            resource.updatedAt = .now
-            try modelContext.save()
-            setStatus("\(actionName) \(resource.displayName)")
-        } catch {
-            resource.status = ResourceAccessStatusResolver.failureStatus(for: error, fallbackPath: resource.lastResolvedPath)
-            do {
-                try modelContext.save()
-            } catch {
-                modelContext.rollback()
-            }
-            setStatus(error.localizedDescription)
-        }
+        ResourceFinderAccess.perform(
+            resource, actionName: actionName, in: modelContext, onStatus: setStatus, action: action
+        )
     }
 
     private func beginResourceRemoval(_ resource: ResourcePinModel) {
-        let cleanup = CleanupPlan.deletingResource(resourceId: resource.id, index: resourceReferenceIndex())
-        resourceRemovalRequest = ResourceRemovalRequest(resource: resource, cleanup: cleanup)
+        do {
+            let graph = try WorkbenchGraph(context: modelContext)
+            let index = graph.resourceIndex(canvases: canvases, todos: todos, snippets: snippets)
+            let cleanup = CleanupPlan.deletingResource(resourceId: resource.id, index: index)
+            resourceRemovalRequest = ResourceRemovalRequest(resource: resource, cleanup: cleanup)
+        } catch {
+            setStatus("Couldn’t check resource links. No records were removed.")
+        }
     }
 
     private func removeResourceFromLibrary(_ request: ResourceRemovalRequest) {
         do {
-            let resource = request.resource
+            let graph = try WorkbenchGraph(context: modelContext)
+            let index = graph.resourceIndex(canvases: canvases, todos: todos, snippets: snippets)
+            guard let resource = resources.first(where: { $0.id == request.id }),
+                  request.isCurrent(resource: resource, index: index) else {
+                setStatus("The resource or its links changed. Review the removal again.")
+                return
+            }
             let cleanup = request.cleanup
             let resourceNodeIds = Set(cleanup.canvasNodeIdsToDelete)
             let resourceEdgeIds = Set(cleanup.canvasEdgeIdsToDelete)
             let todoIdsClearingLinkedResource = Set(cleanup.todoIdsClearingLinkedResource)
             let snippetIdsClearingWorkingDirectory = Set(cleanup.snippetIdsClearingWorkingDirectory)
             let aliasIdsMarkingMissing = Set(cleanup.aliasIdsMarkingMissing)
-            for edge in edges where resourceEdgeIds.contains(edge.id) || resourceNodeIds.contains(edge.sourceNodeId) || resourceNodeIds.contains(edge.targetNodeId) {
+            for edge in graph.edges where resourceEdgeIds.contains(edge.id) || resourceNodeIds.contains(edge.sourceNodeId) || resourceNodeIds.contains(edge.targetNodeId) {
                 modelContext.delete(edge)
             }
-            for node in nodes where resourceNodeIds.contains(node.id) {
+            for node in graph.nodes where resourceNodeIds.contains(node.id) {
                 modelContext.delete(node)
             }
             for todo in todos where todoIdsClearingLinkedResource.contains(todo.id) {
@@ -1337,14 +1304,15 @@ struct ContentView: View {
                 snippet.workingDirectoryRef = nil
                 snippet.updatedAt = .now
             }
-            for alias in aliases where aliasIdsMarkingMissing.contains(alias.id) {
+            for alias in graph.aliases where aliasIdsMarkingMissing.contains(alias.id) {
                 alias.status = .missing
             }
             modelContext.delete(resource)
             try modelContext.save()
-            if selection == .resource(resource.id) {
-                selection = .home
+            if selection == .resource(request.id) { selection = .home }
+            if inspectorSelection == .resource(request.id) {
                 inspectorSelection = nil
+                isInspectorVisible = false
             }
             setStatus("Removed \(request.displayName) from MindDesk metadata. Finder items affected: 0")
         } catch {
@@ -1353,68 +1321,28 @@ struct ContentView: View {
         }
     }
 
-    private func resourceReferenceIndex() -> ReferenceIndex {
-        ReferenceIndex(
-            canvasObjects: canvasObjectReferences(),
-            canvasEdges: canvasEdgeReferences(),
-            todoLinks: todos.map {
-                TodoResourceReference(todoId: $0.id, workspaceId: $0.workspaceId, linkedResourceId: $0.linkedResourceId)
-            },
-            snippetWorkingDirectories: snippets.map {
-                SnippetWorkingDirectoryReference(snippetId: $0.id, resourceId: $0.workingDirectoryRef)
-            },
-            aliases: aliases.map {
-                AliasObjectReference(aliasId: $0.id, sourceObjectType: $0.sourceObjectType, sourceObjectId: $0.sourceObjectId)
-            }
-        )
-    }
-
-    private func canvasObjectReferences() -> [CanvasObjectReference] {
-        let workspaceIdByCanvasId = Dictionary(uniqueKeysWithValues: canvases.map { ($0.id, $0.workspaceId) })
-        return nodes.map {
-            CanvasObjectReference(
-                nodeId: $0.id,
-                canvasId: $0.canvasId,
-                workspaceId: workspaceIdByCanvasId[$0.canvasId] ?? "",
-                objectType: $0.objectType,
-                objectId: $0.objectId
-            )
-        }
-    }
-
-    private func canvasEdgeReferences() -> [CanvasEdgeReference] {
-        edges.map {
-            CanvasEdgeReference(
-                edgeId: $0.id,
-                canvasId: $0.canvasId,
-                sourceNodeId: $0.sourceNodeId,
-                targetNodeId: $0.targetNodeId
-            )
-        }
-    }
-
-    private func resourceRelatedSearchTermsByID() -> [String: [String]] {
-        resourceReferenceIndex().resourceRelatedSearchTermsByID()
-    }
-
     private func deleteSnippet(_ snippet: SnippetModel) {
+        let id = snippet.id
+        let title = snippet.title
         do {
-            let snippetNodeIds = Set(nodes.filter { $0.objectType == "snippet" && $0.objectId == snippet.id }.map(\.id))
-            for edge in edges where snippetNodeIds.contains(edge.sourceNodeId) || snippetNodeIds.contains(edge.targetNodeId) {
+            let graph = try WorkbenchGraph(context: modelContext)
+            let snippetNodeIds = Set(graph.nodes.filter { $0.objectType == "snippet" && $0.objectId == snippet.id }.map(\.id))
+            for edge in graph.edges where snippetNodeIds.contains(edge.sourceNodeId) || snippetNodeIds.contains(edge.targetNodeId) {
                 modelContext.delete(edge)
             }
-            for node in nodes where snippetNodeIds.contains(node.id) {
+            for node in graph.nodes where snippetNodeIds.contains(node.id) {
                 modelContext.delete(node)
             }
-            for alias in aliases where alias.sourceObjectType == "snippet" && alias.sourceObjectId == snippet.id {
+            for alias in graph.aliases where alias.sourceObjectType == "snippet" && alias.sourceObjectId == snippet.id {
                 alias.status = .missing
             }
             modelContext.delete(snippet)
             try modelContext.save()
-            if inspectorSelection == .snippet(snippet.id) {
+            if inspectorSelection == .snippet(id) {
                 inspectorSelection = nil
+                isInspectorVisible = false
             }
-            setStatus("Deleted snippet metadata: \(snippet.title)")
+            setStatus("Deleted snippet metadata: \(title)")
         } catch {
             modelContext.rollback()
             setStatus(error.localizedDescription)
@@ -1422,26 +1350,43 @@ struct ContentView: View {
     }
 
     private func exportManifest() {
-        guard let exportOptions = requestManifestExportOptions() else { return }
+        guard !status.isTransferring, let exportOptions = requestManifestExportOptions() else { return }
         let pairedCanvasCount = canvases.count { $0.workweftBridgeState != nil }
         let excludesPairedCanvases = exportOptions.scope == .completeWorkspaceMap && pairedCanvasCount > 0
         if excludesPairedCanvases && !confirmManifestWithoutPairedCanvases(count: pairedCanvasCount) { return }
+        let url = excludesPairedCanvases
+            ? FileDialogs.saveJSON(suggestedFilename: ImportExportService.manifestExportWithoutBridgeFilename)
+            : FileDialogs.saveJSON()
+        guard let url else { return }
+        guard !excludesPairedCanvases || pairedCanvasCount == canvases.count(where: { $0.workweftBridgeState != nil }) else {
+            setStatus("The paired canvases changed. Review the export again.")
+            return
+        }
         do {
             let manifest = try makeExportManifest(
                 options: exportOptions,
                 allowExcludingPairedCanvases: excludesPairedCanvases || exportOptions.scope == .globalLibraryOnly
             )
-            let url = excludesPairedCanvases
-                ? FileDialogs.saveJSON(suggestedFilename: ImportExportService.manifestExportWithoutBridgeFilename)
-                : FileDialogs.saveJSON()
-            guard let url else { return }
-            let data = try JSONEncoder.minddesk.encode(manifest)
-            try data.write(to: url, options: .atomic)
-            let exclusionNote = excludesPairedCanvases ? " Workweft paired canvases were excluded." : ""
-            setStatus("Exported MindDesk manifest to \(url.path).\(exclusionNote)")
+            status.isTransferring = true
+            setStatus("Exporting MindDesk manifest…")
+            Task { @MainActor [status] in
+                defer { status.isTransferring = false }
+                do {
+                    try await Self.writeManifest(manifest, to: url)
+                    let exclusion = excludesPairedCanvases ? " Workweft paired canvases were excluded." : ""
+                    status.message = "Exported \(url.lastPathComponent).\(exclusion)"
+                } catch {
+                    status.message = "Couldn’t export the manifest. \(error.localizedDescription)"
+                }
+            }
         } catch {
             setStatus(error.localizedDescription)
         }
+    }
+
+    nonisolated static func writeManifest(_ manifest: ExportManifest, to url: URL) async throws {
+        let data = try JSONEncoder.minddesk.encode(manifest)
+        try data.write(to: url, options: .atomic)
     }
 
     private func confirmManifestWithoutPairedCanvases(count: Int) -> Bool {
@@ -1455,16 +1400,18 @@ struct ContentView: View {
     }
 
     private func makeExportManifest(options exportOptions: ManifestExportOptions, allowExcludingPairedCanvases: Bool) throws -> ExportManifest {
+        let full = exportOptions.scope == .completeWorkspaceMap
+        let graph = full ? try WorkbenchGraph(context: modelContext) : nil
         let baseManifest = try ImportExportService().makeManifest(
-            workspaces: workspaces,
-            resources: resources,
-            snippets: snippets,
-            canvases: canvases,
-            nodes: nodes,
-            edges: edges,
-            aliases: aliases,
-            todoGroups: todoGroups,
-            todos: todos,
+            workspaces: full ? workspaces : [],
+            resources: full ? resources : resources.filter { $0.scopeRaw == "global" },
+            snippets: full ? snippets : snippets.filter { $0.scopeRaw == "global" },
+            canvases: full ? canvases : [],
+            nodes: graph?.nodes ?? [],
+            edges: graph?.edges ?? [],
+            aliases: graph?.aliases ?? [],
+            todoGroups: full ? todoGroups : [],
+            todos: full ? todos : [],
             allowExcludingPairedCanvases: allowExcludingPairedCanvases
         )
         let scopedManifest = ExportManifestScopePolicy.manifest(
@@ -1543,12 +1490,20 @@ struct ContentView: View {
     }
 
     private func importManifest() {
-        guard let url = FileDialogs.openJSON() else { return }
-        setStatus("Importing MindDesk manifest...")
-        Task { @MainActor in
+        guard !status.isTransferring, let url = FileDialogs.openJSON() else { return }
+        status.isTransferring = true
+        setStatus("Importing MindDesk manifest…")
+        importing = Task { @MainActor in
+            defer {
+                status.isTransferring = false
+                importing = nil
+            }
             let manifest: ExportManifest
             do {
                 manifest = try await Self.loadManifest(from: url)
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                return
             } catch {
                 setStatus(error.localizedDescription)
                 return
@@ -1565,17 +1520,21 @@ struct ContentView: View {
     }
 
     nonisolated private static func loadManifest(from url: URL) async throws -> ExportManifest {
-        try await Task.detached(priority: .userInitiated) {
-            try ImportExportService().decodeManifest(from: url)
-        }.value
+        try Task.checkCancellation()
+        return try ImportExportService().decodeManifest(from: url)
     }
 
 }
 
-enum InspectorSelection: Equatable {
+enum InspectorSelection: Hashable {
     case resource(String)
     case snippet(String)
     case node(String)
+
+    var isSnippet: Bool {
+        if case .snippet = self { return true }
+        return false
+    }
 }
 
 enum QuickOpenCatalogDescriptor {
@@ -1647,6 +1606,11 @@ enum QuickOpenKeyCommandAction: Equatable {
 }
 
 enum QuickOpenKeyCommandPolicy {
+    static func shouldHandle(modifiers: NSEvent.ModifierFlags, hasMarkedText: Bool) -> Bool {
+        // Let the input method confirm/cancel candidates and let AppKit extend text selections.
+        !hasMarkedText && modifiers.intersection([.command, .control, .option, .shift]).isEmpty
+    }
+
     static func action(forKeyCode keyCode: UInt16) -> QuickOpenKeyCommandAction {
         switch keyCode {
         case 36, 76:
@@ -1671,9 +1635,13 @@ enum QuickOpenSelectedRecordPolicy {
     }
 }
 
-enum QuickOpenSnapshotLifecyclePolicy {
-    static func recordsAfterDismiss() -> [QuickOpenRecord] {
-        []
+/// One sheet item owns both its lifetime and its catalog, including the very first ⌘K.
+final class QuickOpenPresentation: Identifiable {
+    let id = UUID()
+    let records: [QuickOpenRecord]
+
+    init(records: [QuickOpenRecord]) {
+        self.records = records
     }
 }
 
@@ -1735,8 +1703,8 @@ struct QuickOpenResultRowPresentation: Equatable {
         accessibilityLabel = [
             kindText,
             titleText,
-            subtitleText,
-            locationText
+            record.subtitle,
+            locationText == kindText ? nil : locationText
         ]
             .compactMap { $0 }
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -1750,185 +1718,244 @@ struct QuickOpenPanel: View {
     let onOpen: (QuickOpenRecord) -> Void
     @FocusState private var isSearchFocused: Bool
     @State private var query = ""
-    @State private var results: [QuickOpenRecord] = []
+    @State private var results: [QuickOpenRecord]
     @State private var selectedIndex = 0
     @State private var kindFilter: QuickOpenRecordKind?
+    @State private var search: QuickOpenSearch
+    @State private var completed = QuickOpenSearchRequest()
+    @State private var pendingKeys = QuickOpenPendingKeys()
+
+    init(records: [QuickOpenRecord], onOpen: @escaping (QuickOpenRecord) -> Void) {
+        self.records = records
+        self.onOpen = onOpen
+        _results = State(initialValue: Array(records.prefix(20)))
+        _search = State(initialValue: QuickOpenSearch(records: records))
+    }
+
+    private var request: QuickOpenSearchRequest {
+        QuickOpenSearchRequest(query: query, kind: kindFilter)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+        let input = request
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
                 TextField("Search MindDesk", text: $query)
                     .textFieldStyle(.plain)
+                    .font(.title3)
                     .focused($isSearchFocused)
                     .accessibilityLabel("Quick Open search")
                     .help(QuickOpenCatalogDescriptor.searchHelpText)
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        isSearchFocused = true
+                    } label: {
+                        Label("Clear search", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Clear search")
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(.regularMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
 
-            HStack(spacing: 6) {
-                Button("All") { kindFilter = nil }
-                    .tint(kindFilter == nil ? .accentColor : .secondary)
+            Picker("Filter by content type", selection: $kindFilter) {
+                Text("All").tag(nil as QuickOpenRecordKind?)
                 ForEach(QuickOpenCatalogDescriptor.searchableKinds, id: \.self) { kind in
-                    Button(kind.title) { kindFilter = kind }
-                        .tint(kindFilter == kind ? .accentColor : .secondary)
+                    Text(kind.title).tag(Optional(kind))
                 }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .labelsHidden()
             .accessibilityLabel("Filter by content type")
-
-            if results.isEmpty {
-                ContentUnavailableView(
-                    records.isEmpty ? "No MindDesk items yet" : "No matching items",
-                    systemImage: "magnifyingglass",
-                    description: Text(
-                        records.isEmpty
-                            ? QuickOpenCatalogDescriptor.emptyCatalogText
-                            : QuickOpenCatalogDescriptor.queryHintText
-                    )
-                )
-                    .frame(maxWidth: .infinity, minHeight: 320)
-            } else {
-                ScrollViewReader { proxy in
-                    List(Array(results.enumerated()), id: \.element.id) { index, record in
-                        let presentation = QuickOpenResultRowPresentation(record: record)
-                        Button {
-                            selectedIndex = index
-                            openSelectedResult()
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: presentation.systemImage)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 18)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Text(presentation.titleText)
-                                            .font(.body.weight(.semibold))
-                                            .lineLimit(1)
-                                        Spacer(minLength: 8)
-                                        Text(presentation.kindText)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Text(presentation.subtitleText)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    if let locationText = presentation.locationText {
-                                        Text(locationText)
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                            }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                            .background(selectedIndex == index ? Color.accentColor.opacity(0.16) : Color.clear)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(presentation.accessibilityLabel)
-                        }
-                        .id(record.id)
-                        .buttonStyle(.plain)
-                        .onHover { hovering in
-                            if hovering {
-                                selectedIndex = index
-                            }
-                        }
-                    }
-                    .listStyle(.plain)
-                    .frame(minHeight: 320)
-                    .onChange(of: selectedIndex) { _, _ in
-                        scrollSelectedResult(with: proxy, results: results)
-                    }
-                    .onChange(of: results.map(\.id)) { _, _ in
-                        selectedIndex = QuickOpenSelectionPolicy.normalizedIndex(selectedIndex, resultCount: results.count)
-                        scrollSelectedResult(with: proxy, results: results)
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+            Divider()
+            if results.isEmpty && completed == input {
+                ContentUnavailableView {
+                    Label(records.isEmpty ? "No MindDesk items yet" : "No matches", systemImage: "magnifyingglass")
+                } description: {
+                    Text(records.isEmpty ? QuickOpenCatalogDescriptor.emptyCatalogText : QuickOpenCatalogDescriptor.queryHintText)
+                } actions: {
+                    if kindFilter != nil {
+                        Button("Search All Types") { kindFilter = nil }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                resultList
+                    .allowsHitTesting(completed == input)
+                    .accessibilityHidden(completed != input)
             }
+            Divider()
+            HStack(spacing: 14) {
+                if completed != input {
+                    Text("Searching…")
+                } else if !results.isEmpty {
+                    Text("\(selectedIndex + 1) / \(results.count)").monospacedDigit()
+                        .accessibilityLabel("Result \(selectedIndex + 1) of \(results.count) shown")
+                }
+                Spacer()
+                Text("↑ ↓  Navigate")
+                Text("↩  Open")
+                Button("Esc  Close") { dismiss() }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close Quick Open")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 18)
+            .frame(height: 34)
         }
-        .padding(16)
         .frame(width: 620, height: 490)
-        .background(QuickOpenKeyMonitor { event in
-            handleKeyDown(event)
-        })
-        .onAppear {
-            refreshResults(resetSelection: true)
-            Task { @MainActor in
-                isSearchFocused = true
-            }
-        }
-        .onChange(of: query) { _, _ in
-            refreshResults(resetSelection: true)
-        }
-        .onChange(of: kindFilter) { _, _ in
-            refreshResults(resetSelection: true)
-            isSearchFocused = true
-        }
-        .onChange(of: records) { _, _ in
-            refreshResults(resetSelection: false)
+        .background(QuickOpenKeyMonitor { event in handleKeyDown(event) })
+        .onAppear { isSearchFocused = true }
+        .onChange(of: kindFilter) { _, _ in isSearchFocused = true }
+        .task(id: input) {
+            pendingKeys.prepare(for: input)
+            guard completed != input else { return }
+            let matches = await search.results(input)
+            guard !Task.isCancelled, input == request else { return }
+            let pending = pendingKeys.consume(for: input, count: matches.count)
+            selectedIndex = pending.index
+            results = matches
+            completed = input
+            if pending.open { openSelectedResult() }
         }
         .onMoveCommand { direction in
             switch direction {
-            case .down:
-                selectedIndex = QuickOpenSelectionPolicy.movedIndex(current: selectedIndex, delta: 1, resultCount: results.count)
-            case .up:
-                selectedIndex = QuickOpenSelectionPolicy.movedIndex(current: selectedIndex, delta: -1, resultCount: results.count)
-            default:
-                break
+            case .down: moveSelection(by: 1)
+            case .up: moveSelection(by: -1)
+            default: break
             }
         }
     }
 
-    private func refreshResults(resetSelection: Bool) {
-        let scopedRecords = kindFilter.map { kind in records.filter { $0.kind == kind } } ?? records
-        results = QuickOpenIndex.results(for: query, in: scopedRecords, limit: 20)
-        if resetSelection {
-            selectedIndex = 0
-        } else {
-            selectedIndex = QuickOpenSelectionPolicy.normalizedIndex(selectedIndex, resultCount: results.count)
+    private var resultList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(Array(results.enumerated()), id: \.element.id) { index, record in
+                        Button {
+                            guard completed == request else { return }
+                            onOpen(record)
+                            dismiss()
+                        } label: {
+                            QuickOpenResultRow(record: record, selected: selectedIndex == index)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selectedIndex == index ? [.isSelected] : [])
+                        .id(record.id)
+                    }
+                }
+                .padding(8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: selectedIndex) { _, _ in
+                scrollSelectedResult(with: proxy, results: results)
+            }
+            .onChange(of: completed) { _, _ in
+                scrollSelectedResult(with: proxy, results: results)
+            }
         }
+    }
+
+    private func moveSelection(by delta: Int) {
+        guard completed == request else {
+            pendingKeys.move(delta, for: request)
+            return
+        }
+        selectedIndex = QuickOpenSelectionPolicy.movedIndex(
+            current: selectedIndex, delta: delta, resultCount: results.count
+        )
     }
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
+        let editor = event.window?.firstResponder as? NSTextInputClient
+        guard QuickOpenKeyCommandPolicy.shouldHandle(
+            modifiers: event.modifierFlags, hasMarkedText: editor?.hasMarkedText() == true
+        ) else { return false }
         switch QuickOpenKeyCommandPolicy.action(forKeyCode: event.keyCode) {
         case .openSelected:
             openSelectedResult()
-            return true
         case .dismiss:
             dismiss()
-            return true
         case .moveSelection(let delta):
-            selectedIndex = QuickOpenSelectionPolicy.movedIndex(current: selectedIndex, delta: delta, resultCount: results.count)
-            return true
+            moveSelection(by: delta)
         case .ignore:
             return false
         }
+        return true
     }
 
     private func scrollSelectedResult(with proxy: ScrollViewProxy, results: [QuickOpenRecord]) {
-        guard let target = QuickOpenScrollFollowPolicy.target(selectedIndex: selectedIndex, results: results) else {
-            return
-        }
+        guard let target = QuickOpenScrollFollowPolicy.target(selectedIndex: selectedIndex, results: results) else { return }
         proxy.scrollTo(target.id, anchor: target.anchor.unitPoint)
     }
 
     private func openSelectedResult() {
-        guard let record = QuickOpenSelectedRecordPolicy.selectedRecord(in: results, selectedIndex: selectedIndex) else {
+        guard completed == request else {
+            pendingKeys.submit(request)
             return
         }
+        guard let record = QuickOpenSelectedRecordPolicy.selectedRecord(in: results, selectedIndex: selectedIndex) else { return }
         onOpen(record)
         dismiss()
     }
+}
 
+private struct QuickOpenResultRow: View {
+    let record: QuickOpenRecord
+    let selected: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let item = QuickOpenResultRowPresentation(record: record)
+        HStack(spacing: 12) {
+            Image(systemName: item.systemImage)
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.titleText)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                if !record.subtitle.isEmpty {
+                    Text(record.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(record.kind == .resource ? .middle : .tail)
+                }
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(item.kindText).font(.caption.weight(.medium))
+                if let location = item.locationText, location != item.kindText {
+                    Text(location).font(.caption)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: 185, alignment: .trailing)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 49)
+        .contentShape(Rectangle())
+        .background(
+            selected ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(hovered ? 0.09 : 0),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .onHover { hovered = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.accessibilityLabel)
+        .help(item.accessibilityLabel)
+    }
 }
 
 private struct QuickOpenKeyMonitor: NSViewRepresentable {
@@ -2042,6 +2069,7 @@ struct SidebarWorkspaceRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: workspace.isPinned ? "pin.fill" : "rectangle.3.group")
+                .accessibilityHidden(true)
                 .foregroundStyle(workspace.isPinned ? Color.accentColor : Color.secondary)
                 .frame(width: 16)
             Text(workspace.title)
@@ -2079,6 +2107,7 @@ struct SidebarResourceRow: View {
             }
             .buttonStyle(.borderless)
             .help("Copy full path")
+            .accessibilityLabel("Copy path for \(resource.displayName)")
         }
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
@@ -2088,57 +2117,76 @@ struct SidebarResourceRow: View {
 
 struct WorkspaceRenameSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let workspace: WorkspaceModel
-    let onSave: () -> Void
-    @State private var title: String
-    @State private var details: String
+    @FocusState private var titleFocused: Bool
+    private let onSave: (WorkspaceDraft) throws -> Void
+    private let suggestedTitle: String?
+    @State private var draft: WorkspaceDraft
+    @State private var saveError: String?
 
-    init(workspace: WorkspaceModel, onSave: @escaping () -> Void) {
-        self.workspace = workspace
-        self.onSave = onSave
-        _title = State(initialValue: workspace.title)
-        _details = State(initialValue: workspace.details)
+    init(workspace: WorkspaceModel, onSave: @escaping () throws -> Void) {
+        suggestedTitle = nil
+        _draft = State(initialValue: WorkspaceDraft(title: workspace.title, details: workspace.details))
+        self.onSave = { draft in
+            workspace.title = draft.title
+            workspace.details = draft.details
+            try onSave()
+        }
+    }
+
+    init(suggestedTitle: String, create: @escaping (WorkspaceDraft) throws -> Void) {
+        self.suggestedTitle = suggestedTitle
+        _draft = State(initialValue: WorkspaceDraft())
+        onSave = create
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Rename Workspace")
+            Text(suggestedTitle == nil ? "Rename Workspace" : "New Workspace")
                 .font(.title2.bold())
             LabeledContent("Title") {
-                TextField("Title", text: $title)
+                TextField(suggestedTitle ?? "Title", text: $draft.title)
+                    .focused($titleFocused)
                     .accessibilityLabel("Workspace title")
             }
             LabeledContent("Description") {
-                TextField("Optional", text: $details, axis: .vertical)
+                TextField("Optional", text: $draft.details, axis: .vertical)
                     .lineLimit(3...6)
                     .accessibilityLabel("Workspace description")
+            }
+            if let saveError {
+                Label(saveError, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    workspace.title = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Workspace" : title
-                    workspace.details = details
-                    onSave()
-                    dismiss()
+                Button(suggestedTitle == nil ? "Save" : "Create") {
+                    do {
+                        try onSave(draft.normalized(fallback: suggestedTitle ?? "Untitled Workspace"))
+                        dismiss()
+                    } catch {
+                        saveError = "Couldn’t save this workspace. Your changes are still here."
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             }
         }
-        .padding()
-        .frame(width: 420)
+        .padding(20)
+        .frame(width: 460)
+        .onAppear { titleFocused = true }
     }
 }
 
 struct ResourceRenameSheet: View {
     @Environment(\.dismiss) private var dismiss
     let resource: ResourcePinModel
-    let onSave: () -> Void
+    let onSave: () throws -> Void
+    @State private var saveError: String?
     @State private var title: String
     @State private var note: String
 
-    init(resource: ResourcePinModel, onSave: @escaping () -> Void) {
+    init(resource: ResourcePinModel, onSave: @escaping () throws -> Void) {
         self.resource = resource
         self.onSave = onSave
         _title = State(initialValue: resource.customName.isEmpty ? resource.title : resource.customName)
@@ -2167,13 +2215,21 @@ struct ResourceRenameSheet: View {
                     .lineLimit(3...6)
                     .accessibilityLabel("Resource note")
             }
+            if let saveError {
+                Label(saveError, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
                     resource.applyRename(titleInput: title, note: note)
-                    onSave()
-                    dismiss()
+                    do {
+                        try onSave()
+                        dismiss()
+                    } catch {
+                        saveError = "Couldn’t save this resource. Your changes are still here."
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
@@ -2181,235 +2237,6 @@ struct ResourceRenameSheet: View {
         }
         .padding()
         .frame(width: 460)
-    }
-}
-
-struct HomeView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let workspaces: [WorkspaceModel]
-    let workspaceBriefsByID: [String: WorkspaceReentryBrief]
-    let resources: [ResourcePinModel]
-    let snippets: [SnippetModel]
-    let onSelectWorkspace: (WorkspaceModel) -> Void
-    let onSelectResource: (ResourcePinModel) -> Void
-    let onOpenResource: (ResourcePinModel) -> Void
-    let onCopyResourcePath: (ResourcePinModel) -> Void
-    let onInspectResource: (ResourcePinModel) -> Void
-    let onCopySnippet: (SnippetModel) -> Void
-    let onEditSnippet: (SnippetModel) -> Void
-    let onDeleteSnippet: (SnippetModel) -> Void
-    let onInspectSnippet: (SnippetModel) -> Void
-    var onCreateWorkspace: () -> Void = {}
-    var onShowResources: () -> Void = {}
-    var onShowSnippets: () -> Void = {}
-    @State private var expandedSnippetIDs: Set<String> = []
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                Text("Home")
-                    .font(.largeTitle.bold())
-
-                DashboardSection(title: "Recent Workspaces") {
-                    if workspaces.isEmpty {
-                        DashboardEmptyState(title: "No workspaces yet", systemImage: "rectangle.3.group", actionTitle: "New Workspace", action: onCreateWorkspace, prominent: true)
-                    } else {
-                        CardGrid {
-                            ForEach(workspaces.prefix(6)) { workspace in
-                                HomeWorkspaceResumeCard(
-                                    workspace: workspace,
-                                    brief: workspaceBriefsByID[workspace.id],
-                                    onSelect: { onSelectWorkspace(workspace) }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                DashboardSection(title: "Pinned Resources") {
-                    if resources.isEmpty {
-                        DashboardEmptyState(
-                            title: "No pinned resources",
-                            systemImage: "pin",
-                            actionTitle: "Browse Resources",
-                            action: onShowResources
-                        )
-                    } else {
-                        CardGrid {
-                            ForEach(resources.prefix(8)) { resource in
-                                HomeResourceCard(
-                                    resource: resource,
-                                    onSelect: { onSelectResource(resource) },
-                                    onOpen: { onOpenResource(resource) },
-                                    onCopy: { onCopyResourcePath(resource) },
-                                    onInspect: { onInspectResource(resource) }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                DashboardSection(title: "Recent Snippets") {
-                    if snippets.isEmpty {
-                        DashboardEmptyState(title: "No snippets yet", systemImage: "text.quote", actionTitle: "Browse Snippets", action: onShowSnippets)
-                    } else {
-                        CardGrid {
-                            ForEach(snippets.prefix(8)) { snippet in
-                                SnippetActionCard(
-                                    snippet: snippet,
-                                    isExpanded: expandedSnippetIDs.contains(snippet.id),
-                                    compact: true,
-                                    onToggleExpanded: { toggleSnippet(snippet) },
-                                    onCopy: { onCopySnippet(snippet) },
-                                    onEdit: { onEditSnippet(snippet) },
-                                    onDelete: { onDeleteSnippet(snippet) },
-                                    onInspect: { onInspectSnippet(snippet) },
-                                    onOpenTerminal: nil,
-                                    onRun: nil
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func toggleSnippet(_ snippet: SnippetModel) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-            if expandedSnippetIDs.contains(snippet.id) {
-                expandedSnippetIDs.remove(snippet.id)
-            } else {
-                expandedSnippetIDs.insert(snippet.id)
-            }
-        }
-    }
-}
-
-enum HomeRecentWorkspacePresentationPolicy {
-    nonisolated static let workspaceLimit = 6
-    nonisolated static let visibleBadgeLimit = 2
-
-    nonisolated static func orderedWorkspaces(
-        _ workspaces: [WorkspaceModel],
-        limit: Int = workspaceLimit
-    ) -> [WorkspaceModel] {
-        let records = workspaces.map {
-            WorkspaceRecencyRecord(id: $0.id, lastOpenedAt: $0.lastOpenedAt, updatedAt: $0.updatedAt)
-        }
-        let orderedIDs = WorkspaceRecencyOrdering.recent(records, limit: limit).map(\.id)
-        let byID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
-        return orderedIDs.compactMap { byID[$0] }
-    }
-
-    nonisolated static func visibleBadges(
-        for brief: WorkspaceReentryBrief?,
-        limit: Int = visibleBadgeLimit
-    ) -> [WorkspaceReentryBadge] {
-        guard let brief else { return [] }
-        return Array(brief.badges.prefix(max(0, limit)))
-    }
-
-    nonisolated static func taskSummary(for brief: WorkspaceReentryBrief?) -> String? {
-        guard let brief, brief.openTaskCount > 0 else { return nil }
-        return "\(brief.openTaskCount) open"
-    }
-}
-
-struct HomeWorkspaceResumeCard: View {
-    let workspace: WorkspaceModel
-    let brief: WorkspaceReentryBrief?
-    let onSelect: () -> Void
-
-    private var displayText: WorkspaceReentryBriefDisplayText? {
-        guard let brief else { return nil }
-        return WorkspaceReentryBriefDisplayPolicy.text(
-            for: brief,
-            taskTitles: [],
-            resourceIssueTitles: [],
-            snippetTitles: []
-        )
-    }
-
-    private var canvasText: String {
-        displayText?.canvasValue ?? "Canvas"
-    }
-
-    private var taskText: String? {
-        HomeRecentWorkspacePresentationPolicy.taskSummary(for: brief)
-    }
-
-    private var issueText: String? {
-        guard let brief, brief.resourceIssueCount > 0 else { return nil }
-        return "\(brief.resourceIssueCount) issue\(brief.resourceIssueCount == 1 ? "" : "s")"
-    }
-
-    private var visibleBadges: [WorkspaceReentryBadge] {
-        HomeRecentWorkspacePresentationPolicy.visibleBadges(for: brief)
-    }
-
-    var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: workspace.isPinned ? "pin.fill" : "rectangle.3.group")
-                        .font(.title3)
-                        .foregroundStyle(workspace.isPinned ? Color.accentColor : Color.secondary)
-                        .frame(width: 24, height: 24)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(workspace.title)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .help(workspace.title)
-                        if !workspace.details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text(workspace.details)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-
-                if !visibleBadges.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(visibleBadges) { badge in
-                            WorkspaceResumeBadgeView(badge: badge)
-                        }
-                    }
-                    .frame(height: 22, alignment: .leading)
-                }
-
-                HStack(spacing: 10) {
-                    Label(canvasText, systemImage: "rectangle.connected.to.line.below")
-                        .lineLimit(1)
-                        .help(canvasText)
-                    if let taskText {
-                        Label(taskText, systemImage: "checklist")
-                            .lineLimit(1)
-                            .help(taskText)
-                    }
-                    if let issueText {
-                        Label(issueText, systemImage: "exclamationmark.triangle")
-                            .lineLimit(1)
-                            .help(issueText)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .frame(height: 18, alignment: .leading)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
-            .background(.thinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-        .help(workspace.details.isEmpty ? workspace.title : workspace.details)
-        .accessibilityLabel(([workspace.title, canvasText] + [taskText.map { "\($0) task\(brief?.openTaskCount == 1 ? "" : "s")" }, issueText].compactMap { $0 }).joined(separator: ", "))
     }
 }
 
@@ -2498,193 +2325,6 @@ enum WorkspaceReentryBriefDisplayPolicy {
     }
 }
 
-struct WorkspaceResumeBriefView: View {
-    let brief: WorkspaceReentryBrief
-    let todosByID: [String: WorkspaceTodoModel]
-    let resourcesByID: [String: ResourcePinModel]
-    let snippetsByID: [String: SnippetModel]
-    let onShowCanvas: () -> Void
-    let onShowTasks: () -> Void
-    let onShowResources: () -> Void
-    let onShowSnippets: () -> Void
-
-    private var canvasText: String {
-        displayText.canvasValue
-    }
-
-    private var taskTitles: [String] {
-        brief.nextTaskIds.compactMap { todosByID[$0]?.title }
-    }
-
-    private var resourceIssueTitles: [String] {
-        brief.resourceIssueIds.compactMap { resourcesByID[$0]?.displayName }
-    }
-
-    private var snippetTitles: [String] {
-        brief.recentSnippetIds.compactMap { snippetsByID[$0]?.title }
-    }
-
-    private var displayText: WorkspaceReentryBriefDisplayText {
-        WorkspaceReentryBriefDisplayPolicy.text(
-            for: brief,
-            taskTitles: taskTitles,
-            resourceIssueTitles: resourceIssueTitles,
-            snippetTitles: snippetTitles
-        )
-    }
-
-    private var taskSummary: String {
-        displayText.taskValue
-    }
-
-    private var resourceSummary: String {
-        displayText.resourceValue
-    }
-
-    private var snippetSummary: String {
-        displayText.snippetValue
-    }
-
-    private var nextTaskAction: WorkspaceReentryEntryAction {
-        WorkspaceReentryEntryActionPolicy.action(
-            for: .nextTasks,
-            brief: brief,
-            visibleTaskTitles: taskTitles
-        )
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !brief.badges.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(brief.badges) { badge in
-                        WorkspaceResumeBadgeView(badge: badge)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .frame(height: 22, alignment: .leading)
-            }
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 158), spacing: 8)], spacing: 8) {
-                resumeButton(
-                    title: "Canvas",
-                    value: canvasText,
-                    detail: brief.isLargeDataDegraded || brief.unresolvedReferenceCount > 0 ? canvasDetailText : nil,
-                    systemImage: "rectangle.connected.to.line.below",
-                    action: onShowCanvas
-                )
-                if nextTaskAction.isEnabled {
-                    resumeButton(
-                        title: "Next",
-                        value: taskSummary,
-                        detail: brief.isLargeDataDegraded || !taskTitles.isEmpty ? displayText.taskDetail : nil,
-                        systemImage: "checklist",
-                        action: onShowTasks
-                    )
-                } else {
-                    resumeItem(
-                        title: "Next",
-                        value: taskSummary,
-                        detail: brief.isLargeDataDegraded || !taskTitles.isEmpty ? displayText.taskDetail : nil,
-                        systemImage: "checklist"
-                    )
-                }
-                resumeButton(
-                    title: "Resources",
-                    value: resourceSummary,
-                    detail: brief.isLargeDataDegraded || !resourceIssueTitles.isEmpty ? displayText.resourceDetail : nil,
-                    systemImage: "externaldrive.badge.exclamationmark",
-                    action: onShowResources
-                )
-                resumeButton(
-                    title: "Snippets",
-                    value: snippetSummary,
-                    detail: brief.isLargeDataDegraded || !snippetTitles.isEmpty ? displayText.snippetDetail : nil,
-                    systemImage: "text.quote",
-                    action: onShowSnippets
-                )
-            }
-        }
-        .padding(10)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .accessibilityElement(children: .contain)
-    }
-
-    private var canvasDetailText: String {
-        displayText.canvasDetail
-    }
-
-    private func resumeButton(
-        title: String,
-        value: String,
-        detail: String?,
-        systemImage: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            resumeContent(title: title, value: value, detail: detail, systemImage: systemImage)
-        }
-        .buttonStyle(.plain)
-        .help(resumeAccessibilityText(title: title, value: value, detail: detail))
-        .accessibilityLabel(resumeAccessibilityText(title: title, value: value, detail: detail))
-    }
-
-    private func resumeItem(
-        title: String,
-        value: String,
-        detail: String?,
-        systemImage: String
-    ) -> some View {
-        resumeContent(title: title, value: value, detail: detail, systemImage: systemImage)
-            .accessibilityElement(children: .ignore)
-            .help(resumeAccessibilityText(title: title, value: value, detail: detail))
-            .accessibilityLabel(resumeAccessibilityText(title: title, value: value, detail: detail))
-    }
-
-    private func resumeAccessibilityText(title: String, value: String, detail: String?) -> String {
-        ([title, value] + [detail].compactMap { $0 }).joined(separator: ", ")
-    }
-
-    private func resumeContent(
-        title: String,
-        value: String,
-        detail: String?,
-        systemImage: String
-    ) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text(value)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    if let detail {
-                        Text(detail)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-            } icon: {
-                Image(systemName: systemImage)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 18)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, minHeight: 68, alignment: .topLeading)
-        .background(Color.secondary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .contentShape(RoundedRectangle(cornerRadius: 8))
-    }
-}
-
 enum WorkspaceReentryEntryKind: Equatable, Sendable {
     case canvas
     case nextTasks
@@ -2769,17 +2409,13 @@ enum QuickOpenWebCardRecordPolicy {
             workspaces.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let navigableCanvasIDs = Set(canvases.compactMap { canvas in
-            workspacesByID[canvas.workspaceId] == nil ? nil : canvas.id
-        })
         let canvasesByID = Dictionary(
-            canvases.map { ($0.id, $0) },
+            canvases.lazy.filter { $0.workweftBridgeState == nil }.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
 
         return nodes.compactMap { node -> QuickOpenRecord? in
-            guard navigableCanvasIDs.contains(node.canvasId),
-                  node.objectType == WorkbenchObjectKind.webURL.rawValue,
+            guard node.objectType == WorkbenchObjectKind.webURL.rawValue,
                   WorkbenchObjectReferencePolicy.isCompatible(
                       nodeType: node.nodeTypeRaw,
                       objectType: WorkbenchObjectKind.webURL.rawValue
@@ -2916,7 +2552,7 @@ enum QuickOpenWebCardDeepLinkPolicy {
         guard QuickOpenWebCardRecordPolicy.normalizedURL(for: node) != nil else {
             return .blocked(.invalidURL)
         }
-        guard let canvas = canvases.first(where: { $0.id == node.canvasId }) else {
+        guard let canvas = canvases.first(where: { $0.id == node.canvasId && $0.workweftBridgeState == nil }) else {
             return .blocked(.missingCanvas)
         }
         guard workspaceIDs.contains(canvas.workspaceId) else {
@@ -3036,241 +2672,6 @@ enum WorkspaceReentryEntryActionPolicy {
     }
 }
 
-struct WorkspaceResumeBadgeView: View {
-    let badge: WorkspaceReentryBadge
-
-    private var label: String {
-        switch badge.kind {
-        case .overdueTasks:
-            return "\(badge.count) overdue"
-        case .dueSoonTasks:
-            return "\(badge.count) due"
-        case .openTasks:
-            return "\(badge.count) open"
-        case .resourceIssues:
-            return "\(badge.count) issue\(badge.count == 1 ? "" : "s")"
-        }
-    }
-
-    private var systemImage: String {
-        switch badge.kind {
-        case .overdueTasks:
-            return "exclamationmark.circle"
-        case .dueSoonTasks:
-            return "clock"
-        case .openTasks:
-            return "circle"
-        case .resourceIssues:
-            return "exclamationmark.triangle"
-        }
-    }
-
-    private var tint: Color {
-        switch badge.kind {
-        case .overdueTasks:
-            return .red
-        case .dueSoonTasks, .resourceIssues:
-            return .orange
-        case .openTasks:
-            return .secondary
-        }
-    }
-
-    var body: some View {
-        Label(label, systemImage: systemImage)
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .padding(.horizontal, 7)
-            .frame(height: 22)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.12))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .help(label)
-            .accessibilityLabel(label)
-    }
-}
-
-struct HomeResourceCard: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let resource: ResourcePinModel
-    let onSelect: () -> Void
-    let onOpen: () -> Void
-    let onCopy: () -> Void
-    let onInspect: () -> Void
-    @StateObject private var feedback = TransientFeedbackController()
-
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Button(action: onSelect) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: resource.targetType == .folder ? "folder" : "doc")
-                        .font(.title3)
-                        .frame(width: 24)
-                        .foregroundStyle(resource.targetType == .folder ? Color.accentColor : Color.secondary)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(resource.displayName)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .help(resource.displayName)
-                        Text(resource.displayPath)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .truncationMode(.middle)
-                            .help(resource.displayPath)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(12)
-                .padding(.bottom, 28)
-                .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
-                .background(.thinMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
-            .simultaneousGesture(TapGesture(count: 2).onEnded { _ in onOpen() })
-
-            HStack(spacing: 5) {
-                Button(action: onOpen) {
-                    Image(systemName: "arrow.up.forward.app")
-                }
-                .buttonStyle(CardIconButtonStyle())
-                .help(resource.targetType == .folder ? "Open in Finder" : "Reveal in Finder")
-                .accessibilityLabel(resource.targetType == .folder ? "Open in Finder" : "Reveal in Finder")
-                Button {
-                    onCopy()
-                    showFeedback("Copied")
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                }
-                .buttonStyle(CardIconButtonStyle())
-                .help("Copy full path")
-                .accessibilityLabel("Copy full path")
-                Button(action: onInspect) {
-                    Image(systemName: "info.circle")
-                }
-                .buttonStyle(CardIconButtonStyle())
-                .help("Show details")
-                .accessibilityLabel("Show details")
-            }
-            .padding(8)
-
-            if let message = feedback.message {
-                Text(message)
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.92))
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
-                    .padding(.bottom, 36)
-                    .padding(.trailing, 8)
-                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale))
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: feedback.message)
-        .onDisappear { feedback.cancel() }
-        .contextMenu {
-            Button(resource.targetType == .folder ? "Open in Finder" : "Reveal in Finder", action: onOpen)
-            Button("Copy Full Path") {
-                onCopy()
-                showFeedback("Copied")
-            }
-            Button("Details", action: onInspect)
-        }
-    }
-
-    private func showFeedback(_ text: String) {
-        feedback.show(text)
-    }
-}
-
-struct DashboardSection<Content: View>: View {
-    let title: String
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.headline)
-            content
-        }
-    }
-}
-
-struct CardGrid<Content: View>: View {
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12, alignment: .top)], spacing: 12) {
-            content
-        }
-    }
-}
-
-struct DashboardEmptyState: View {
-    let title: String
-    let systemImage: String
-    let actionTitle: String
-    let action: () -> Void
-    var prominent = false
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: systemImage)
-                .frame(width: 20)
-                .foregroundStyle(.secondary)
-            Text(title).foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            if prominent {
-                Button(actionTitle, action: action).buttonStyle(.borderedProminent)
-            } else {
-                Button(actionTitle, action: action)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .accessibilityElement(children: .contain)
-    }
-}
-
-struct DashboardCard: View {
-    let title: String
-    let subtitle: String
-    let systemImage: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(.title3)
-                    .frame(width: 24)
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(.headline)
-                        .lineLimit(1)
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
-                Spacer()
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
-            .background(.thinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
 struct GlobalLibraryResourceSectionDescriptor: Equatable, Identifiable {
     let id: String
     let title: String
@@ -3310,6 +2711,7 @@ struct GlobalLibraryView: View {
     let canvases: [CanvasModel]
     let nodes: [CanvasNodeModel]
     let snippets: [SnippetModel]
+    let todos: [WorkspaceTodoModel]
     let onSelectResource: (ResourcePinModel) -> Void
     let onStatus: (String) -> Void
     let onInspect: (InspectorSelection) -> Void
@@ -3328,7 +2730,7 @@ struct GlobalLibraryView: View {
         GlobalResourceLibrary.displayRecords(
             resources: resources.map(resourceLibraryRecord),
             workspaces: workspaces.map { WorkspaceLibraryRecord(id: $0.id, title: $0.title) },
-            canvasUsages: canvasResourceUsageRecords,
+            canvasUsages: WorkspaceResourceLinks.records(canvases: canvases, nodes: nodes, todos: todos, snippets: snippets),
             workspaceFilterId: selectedWorkspaceFilterId
         )
     }
@@ -3347,15 +2749,23 @@ struct GlobalLibraryView: View {
         })
     }
 
-    private var canvasResourceUsageRecords: [ResourceCanvasUsageRecord] {
-        let workspaceIdByCanvasId = Dictionary(uniqueKeysWithValues: canvases.map { ($0.id, $0.workspaceId) })
-        return nodes.compactMap { node in
-            guard node.objectType == "resourcePin",
-                  let resourceId = node.objectId,
-                  let workspaceId = workspaceIdByCanvasId[node.canvasId] else {
-                return nil
+    private var workspaceFilter: some View {
+        HStack(spacing: 6) {
+            Picker("Resources used by", selection: $workspaceFilterId) {
+                Text("All Workspaces").tag("")
+                ForEach(workspaces) { workspace in
+                    Text(workspace.title).tag(workspace.id)
+                }
             }
-            return ResourceCanvasUsageRecord(resourceId: resourceId, workspaceId: workspaceId)
+            .pickerStyle(.menu)
+            .frame(maxWidth: 284)
+            if selectedWorkspaceFilterId != nil {
+                Button { workspaceFilterId = "" } label: {
+                    Label("Clear workspace filter", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .help("Clear workspace filter")
+            }
         }
     }
 
@@ -3365,18 +2775,16 @@ struct GlobalLibraryView: View {
         let usageByResourceID = workspaceUsageByResourceID(from: records)
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Text(title)
-                        .font(.title.bold())
-                    Spacer()
-                    Picker("Used By", selection: $workspaceFilterId) {
-                        Text("All Workspaces").tag("")
-                        ForEach(workspaces) { workspace in
-                            Text(workspace.title).tag(workspace.id)
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        Text(title).font(.title.bold()).fixedSize()
+                        Spacer()
+                        workspaceFilter.fixedSize()
                     }
-                    .pickerStyle(.menu)
-                    .frame(width: 220)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(title).font(.title.bold())
+                        workspaceFilter
+                    }
                 }
                 ForEach(GlobalLibraryResourceSectionPolicy.sections) { section in
                     ResourceListView(
@@ -3401,7 +2809,7 @@ struct GlobalLibraryView: View {
                 }
                 Divider()
                 SnippetLibraryView(
-                    snippets: snippets,
+                    snippets: snippets.filter { $0.scopeRaw == WorkbenchScope.global.rawValue },
                     resources: resources,
                     scope: .global,
                     workspaceId: nil,
@@ -3421,6 +2829,9 @@ struct GlobalLibraryView: View {
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: workspaces.map(\.id)) { _, ids in
+            if !ids.contains(workspaceFilterId) { workspaceFilterId = "" }
+        }
     }
 
     private func resourceLibraryRecord(for resource: ResourcePinModel) -> ResourceLibraryRecord {
@@ -3442,19 +2853,17 @@ struct GlobalLibraryView: View {
 }
 
 struct WorkspaceDetailView: View {
+    @Environment(\.taskDueDays) private var taskDays
     @Environment(\.modelContext) private var modelContext
     let workspaceWindowScopeController: WorkspaceWindowScopeController
     let workspace: WorkspaceModel
     let canvasNodeTarget: PendingWorkspaceCanvasNodeTarget?
-    let reentryBrief: WorkspaceReentryBrief
     let workspaces: [WorkspaceModel]
     let resources: [ResourcePinModel]
     let snippets: [SnippetModel]
     let todos: [WorkspaceTodoModel]
     let todoGroups: [WorkspaceTodoGroupModel]
     let canvases: [CanvasModel]
-    let nodes: [CanvasNodeModel]
-    let edges: [CanvasEdgeModel]
     let onStatus: (String) -> Void
     let onInspect: (InspectorSelection) -> Void
     let onCanvasTabActiveChange: (Bool) -> Void
@@ -3466,15 +2875,18 @@ struct WorkspaceDetailView: View {
     let onDeleteSnippet: (SnippetModel) -> Void
     let onSelectWorkspace: (String) -> Void
     let onRetryPrimaryCanvas: () -> Void
+    let onPreviewResource: (ResourcePinModel) -> Void
+    let onCopySnippet: (SnippetModel) -> Void
     private(set) var clipboardService: ClipboardService = ClipboardService()
     @AppStorage(AppPreferenceKeys.workspaceOpenDestination) private var workspaceOpenDestinationRaw = AppPreferenceDefaults.workspaceOpenDestination
     @State private var tab = WorkspaceDetailTab.defaultTab
     @State private var initializedWorkspaceTabForWorkspaceID: String?
     @State private var openTodoPanelRequest: WorkspaceTodoPanelOpenRequest?
+    @State private var targetedTaskID: String?
     @State private var isTasksTabOpen = true
     @State private var isTasksDoneColumnOpen = true
 
-    private var workspaceResourceTabResources: [ResourcePinModel] {
+    private func workspaceResourceTabResources(_ nodes: [CanvasNodeModel]) -> [ResourcePinModel] {
         WorkspaceResourceDisplayPolicy.resources(
             forWorkspaceID: workspace.id,
             resources: resources,
@@ -3493,31 +2905,23 @@ struct WorkspaceDetailView: View {
     }
 
     private var workspaceAvailableResources: [ResourcePinModel] {
-        resources.filter { $0.scope == .global || $0.workspaceId == workspace.id }
+        let id = workspace.id
+        return resources.filter { $0.isVisible(inWorkspace: id) }
     }
 
     private var workspaceSnippets: [SnippetModel] {
-        snippets.filter { $0.scope == .global || $0.workspaceId == workspace.id }
+        let id = workspace.id
+        return snippets.filter { $0.isVisible(inWorkspace: id) }
     }
 
     private var workspaceTodos: [WorkspaceTodoModel] {
-        todos.filter { $0.workspaceId == workspace.id }
-    }
-
-    private var workspaceTodosByID: [String: WorkspaceTodoModel] {
-        Dictionary(workspaceTodos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    }
-
-    private var resourcesByID: [String: ResourcePinModel] {
-        Dictionary(resources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    }
-
-    private var snippetsByID: [String: SnippetModel] {
-        Dictionary(snippets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let id = workspace.id
+        return todos.filter { $0.workspaceId == id }
     }
 
     private var workspaceTodoGroups: [WorkspaceTodoGroupModel] {
-        todoGroups.filter { $0.workspaceId == workspace.id }
+        let id = workspace.id
+        return todoGroups.filter { $0.workspaceId == id }
     }
 
     private var workspaceCanvas: CanvasModel? {
@@ -3547,34 +2951,44 @@ struct WorkspaceDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(workspace.title)
-                        .font(.title.bold())
-                        .lineLimit(1)
-                    if !workspace.details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(workspace.details)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer()
+            HStack(spacing: 10) {
+                workspaceViewPicker
+                Spacer(minLength: 0)
                 workspaceActionButtons
             }
-            workspaceViewPicker
 
             switch tab {
             case .overview:
-                WorkspaceResumeBriefView(
-                    brief: reentryBrief,
-                    todosByID: workspaceTodosByID,
-                    resourcesByID: resourcesByID,
-                    snippetsByID: snippetsByID,
-                    onShowCanvas: { activateTab(.canvas) },
-                    onShowTasks: showWorkspaceTasksFromResumeBrief,
-                    onShowResources: { activateTab(.resources) },
-                    onShowSnippets: { activateTab(.snippets) }
-                )
+                VisibleCanvasGraph(ids: CanvasRecordScope.nativeIDs(in: canvases, workspaceIDs: [workspace.id])) { nodes, edges in
+                    VStack(alignment: .leading, spacing: 12) {
+                        let brief = WorkspaceReentryBriefMapper.brief(
+                            for: workspace, resources: resources, snippets: snippets, todos: todos,
+                            canvases: canvases, nodes: nodes, edges: edges, now: taskDays.today
+                        )
+                        let items = WorkspaceOverviewItems(brief: brief, todos: todos, resources: resources, snippets: snippets)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(workspace.title).font(.title.bold()).lineLimit(1)
+                                .help(workspace.title).accessibilityAddTraits(.isHeader)
+                            if !workspace.details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text(workspace.details).foregroundStyle(.secondary).lineLimit(2)
+                                    .help(workspace.details).textSelection(.enabled)
+                            }
+                        }
+                        .padding(.top, 6)
+                        WorkspaceResumeBriefView(
+                            brief: brief, items: items,
+                            thumbnail: WorkspaceMapThumbnail(brief: brief, canvases: canvases, nodes: nodes, edges: edges),
+                            onShowCanvas: { activateTab(.canvas) },
+                            onShowTasks: { id in
+                                showWorkspaceTasksFromResumeBrief(brief, tasks: items.tasks, targetID: id)
+                            },
+                            onShowResources: { activateTab(.resources) },
+                            onShowSnippets: { activateTab(.snippets) },
+                            onPreviewResource: onPreviewResource, onCopySnippet: onCopySnippet,
+                            onInspectSnippet: { onInspect(.snippet($0.id)) }
+                        )
+                    }
+                }
             case .tasks:
                 WorkspaceTodoBoardView(
                     workspaceId: workspace.id,
@@ -3584,10 +2998,13 @@ struct WorkspaceDetailView: View {
                     isOpen: $isTasksTabOpen,
                     isDoneColumnOpen: $isTasksDoneColumnOpen,
                     onStatus: onStatus,
-                    presentation: .fullHeightTab
+                    presentation: .fullHeightTab,
+                    initialTaskID: targetedTaskID
                 )
             case .resources:
-                ResourceListView(title: "Workspace Resources", resources: workspaceResourceTabResources, knownResources: resources, scope: .workspace, workspaceId: workspace.id, targetFilter: nil, pinImported: false, onSelect: nil, onStatus: onStatus, onInspect: onInspect, onRemove: removeWorkspaceResourceFromResourcesTab, clipboardService: clipboardService, canRemove: WorkspaceResourceRemovalPolicy.canRemoveFromWorkspaceResources)
+                ResourceLinks(ids: CanvasRecordScope.nativeIDs(in: canvases, workspaceIDs: [workspace.id])) { nodes in
+                    ResourceListView(title: "Workspace Resources", resources: workspaceResourceTabResources(nodes), knownResources: resources, scope: .workspace, workspaceId: workspace.id, targetFilter: nil, pinImported: false, onSelect: nil, onStatus: onStatus, onInspect: onInspect, onRemove: removeWorkspaceResourceFromResourcesTab, clipboardService: clipboardService, canRemove: WorkspaceResourceRemovalPolicy.canRemoveFromWorkspaceResources)
+                }
             case .snippets:
                 SnippetLibraryView(snippets: workspaceSnippets, resources: workspaceAvailableResources, scope: .workspace, workspaceId: workspace.id, onStatus: onStatus, onInspect: onInspect, onEdit: onEditSnippet, onDelete: onDeleteSnippet, clipboardService: clipboardService)
             case .canvas:
@@ -3595,26 +3012,29 @@ struct WorkspaceDetailView: View {
                    let canvasScope = workspaceWindowScopeController.boundCanvas,
                    canvasScope.canvasID == canvas.id,
                    canvasScope.focus.workspaceID == workspace.id {
-                    WorkspaceCanvasView(
-                        workspaceWindowScopeController: workspaceWindowScopeController,
-                        canvasScope: canvasScope,
-                        nodeOwnershipReader: .live(container: modelContext.container),
-                        canvas: canvas,
-                        resources: workspaceAvailableResources,
-                        allResources: resources,
-                        workspaces: workspaces,
-                        snippets: workspaceSnippets,
-                        todos: workspaceTodos,
-                        todoGroups: workspaceTodoGroups,
-                        nodes: nodes.filter { $0.canvasId == canvas.id },
-                        edges: edges.filter { $0.canvasId == canvas.id },
-                        openTodoPanelRequest: openTodoPanelRequest,
-                        onOpenTodoPanelRequestHandled: handleOpenTodoPanelRequestHandled,
-                        onStatus: onStatus,
-                        onInspect: onInspect,
-                        onOpenWorkspace: onSelectWorkspace,
-                        clipboardService: clipboardService
-                    )
+                    VisibleCanvasGraph(ids: [canvas.id]) { nodes, edges in
+                        WorkspaceCanvasView(
+                            workspaceWindowScopeController: workspaceWindowScopeController,
+                            canvasScope: canvasScope,
+                            nodeOwnershipReader: .live(container: modelContext.container),
+                            canvas: canvas,
+                            resources: workspaceAvailableResources,
+                            allResources: resources,
+                            workspaces: workspaces,
+                            snippets: workspaceSnippets,
+                            todos: workspaceTodos,
+                            todoGroups: workspaceTodoGroups,
+                            nodes: nodes,
+                            edges: edges,
+                            openTodoPanelRequest: openTodoPanelRequest,
+                            onOpenTodoPanelRequestHandled: handleOpenTodoPanelRequestHandled,
+                            onStatus: onStatus,
+                            onInspect: onInspect,
+                            onOpenWorkspace: onSelectWorkspace,
+                            clipboardService: clipboardService
+                        )
+                    }
+                    .id(canvas.id)
                 } else {
                     primaryCanvasUnavailableView
                 }
@@ -3624,12 +3044,15 @@ struct WorkspaceDetailView: View {
         .padding(.bottom, 0)
         .padding(.top, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .focusedSceneValue(\.workspaceTab, $tab)
         .onAppear {
             applyWorkspaceOpenDestinationIfNeeded()
             onCanvasTabActiveChange(tab.activatesCanvas)
             markWorkspaceOpened()
         }
         .onChange(of: workspace.id) { _, _ in
+            targetedTaskID = nil
+            openTodoPanelRequest = nil
             tab = WorkspaceDetailTab.tabAfterWorkspaceChange(
                 from: tab,
                 openDestinationRaw: workspaceOpenDestinationRaw
@@ -3643,6 +3066,7 @@ struct WorkspaceDetailView: View {
             activateCanvasForNodeTargetIfNeeded(target)
         }
         .onChange(of: tab) { _, newValue in
+            if newValue != .tasks { targetedTaskID = nil }
             onCanvasTabActiveChange(newValue.activatesCanvas)
         }
     }
@@ -3692,15 +3116,24 @@ struct WorkspaceDetailView: View {
     }
 
     private var workspaceViewPicker: some View {
-        Picker("View", selection: $tab) {
-            ForEach(WorkspaceDetailTab.allCases) { tab in
-                Text(tab.title).tag(tab)
+        ViewThatFits(in: .horizontal) {
+            Picker("View", selection: $tab) {
+                ForEach(WorkspaceDetailTab.allCases) { tab in
+                    Text(tab.title).tag(tab)
+                }
             }
+            .pickerStyle(.segmented)
+            .fixedSize()
+            Picker("View", selection: $tab) {
+                ForEach(WorkspaceDetailTab.allCases) { tab in
+                    Text(tab.title).tag(tab)
+                }
+            }
+            .pickerStyle(.menu)
         }
-        .pickerStyle(.segmented)
         .labelsHidden()
         .accessibilityLabel("Workspace view")
-        .frame(maxWidth: 560, alignment: .leading)
+        .help("Switch workspace views with ⌥⌘1 – ⌥⌘5")
     }
 
     @ViewBuilder
@@ -3739,6 +3172,7 @@ struct WorkspaceDetailView: View {
                 Text(message)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                Button("Try Again", action: onRetryPrimaryCanvas)
             case .ready, .unavailable:
                 Image(systemName: "rectangle.slash")
                     .font(.title)
@@ -3773,11 +3207,13 @@ struct WorkspaceDetailView: View {
         activateTab(nextTab)
     }
 
-    private func showWorkspaceTasksFromResumeBrief() {
+    private func showWorkspaceTasksFromResumeBrief(
+        _ reentryBrief: WorkspaceReentryBrief, tasks: [WorkspaceTodoModel], targetID: String?
+    ) {
         let action = WorkspaceReentryEntryActionPolicy.action(
             for: .nextTasks,
             brief: reentryBrief,
-            visibleTaskTitles: reentryBrief.nextTaskIds.compactMap { workspaceTodosByID[$0]?.title }
+            visibleTaskTitles: tasks.map(\.title)
         )
 
         guard action.isEnabled else {
@@ -3787,6 +3223,7 @@ struct WorkspaceDetailView: View {
             return
         }
         if let targetTab = action.targetTab {
+            targetedTaskID = tasks.first { $0.id == targetID && $0.workspaceId == workspace.id }?.id
             activateTab(titled: targetTab)
         }
         if action.opensTaskPanel {
@@ -3805,74 +3242,4 @@ struct WorkspaceDetailView: View {
         openTodoPanelRequest = nil
     }
 
-}
-
-struct InspectorView: View {
-    let selection: InspectorSelection?
-    let resources: [ResourcePinModel]
-    let snippets: [SnippetModel]
-    let nodes: [CanvasNodeModel]
-    let statusMessage: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Inspector")
-                .font(.headline)
-
-            switch selection {
-            case .resource(let id):
-                if let resource = resources.first(where: { $0.id == id }) {
-                    InspectorRow(title: resource.displayName, subtitle: resource.displayPath, detail: resource.note, icon: resource.targetType == .folder ? "folder" : "doc")
-                } else {
-                    Text("Resource unavailable").foregroundStyle(.secondary)
-                }
-            case .snippet(let id):
-                if let snippet = snippets.first(where: { $0.id == id }) {
-                    InspectorRow(title: snippet.title, subtitle: snippet.kind.rawValue.capitalized, detail: snippet.body, icon: snippet.kind == .prompt ? "text.quote" : "terminal")
-                } else {
-                    Text("Snippet unavailable").foregroundStyle(.secondary)
-                }
-            case .node(let id):
-                if let node = nodes.first(where: { $0.id == id }) {
-                    InspectorRow(title: node.title, subtitle: node.nodeType.rawValue.capitalized, detail: node.body, icon: "rectangle.connected.to.line.below")
-                } else {
-                    Text("Node unavailable").foregroundStyle(.secondary)
-                }
-            case nil:
-                Text("Select an item to inspect.")
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-            Text(statusMessage)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(4)
-        }
-        .padding()
-    }
-}
-
-struct InspectorRow: View {
-    let title: String
-    let subtitle: String
-    let detail: String
-    let icon: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.title3.bold())
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            Text(detail.isEmpty ? "No notes yet." : detail)
-                .font(.body)
-                .textSelection(.enabled)
-        }
-    }
 }

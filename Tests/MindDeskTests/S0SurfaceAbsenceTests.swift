@@ -164,7 +164,7 @@ final class S0SurfaceAbsenceTests: XCTestCase {
             "struct MindDeskFocusedCommands",
             "private struct MindDeskFocusedCommandsKey: FocusedValueKey",
             "extension FocusedValues",
-            ".focusedValue(\\.mindDeskCommands, MindDeskFocusedCommands(",
+            ".focusedSceneValue(\\.mindDeskCommands, MindDeskFocusedCommands(", "sheetIsOpen: sheetIsOpen,",
             "var newWorkspace: () -> Void",
             "var quickOpen: () -> Void",
             "var importManifest: () -> Void",
@@ -775,7 +775,7 @@ final class S0SurfaceAbsenceTests: XCTestCase {
         }
         for token in [
             "struct MindDeskFocusedCommands", "private struct MindDeskFocusedCommandsKey: FocusedValueKey",
-            "extension FocusedValues", ".focusedValue(\\.mindDeskCommands, MindDeskFocusedCommands(",
+            "extension FocusedValues", ".focusedSceneValue(\\.mindDeskCommands, MindDeskFocusedCommands(", "sheetIsOpen: sheetIsOpen,",
             "QuickOpenPanel(", "private func openQuickOpen()", "private func openQuickOpenRecord(_ record: QuickOpenRecord)"
         ] {
             assertSourceContains(rule: rule, token: token, in: content)

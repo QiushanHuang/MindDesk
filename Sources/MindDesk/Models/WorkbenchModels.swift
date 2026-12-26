@@ -37,6 +37,25 @@ enum WorkbenchScope: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+// A malformed scope must never grant access through the legacy display fallback.
+extension ResourcePinModel {
+    var needsReconnect: Bool {
+        !ResourceAuthorizationPolicy.canAccessFileSystem(status: statusRaw, hasBookmarkData: securityScopedBookmarkData != nil)
+    }
+
+    func isVisible(inWorkspace id: String) -> Bool {
+        scopeRaw == WorkbenchScope.global.rawValue ||
+            (scopeRaw == WorkbenchScope.workspace.rawValue && workspaceId == id)
+    }
+}
+
+extension SnippetModel {
+    func isVisible(inWorkspace id: String) -> Bool {
+        scopeRaw == WorkbenchScope.global.rawValue ||
+            (scopeRaw == WorkbenchScope.workspace.rawValue && workspaceId == id)
+    }
+}
+
 enum ResourceTargetType: String, Codable, CaseIterable, Identifiable {
     case file
     case folder
@@ -500,25 +519,18 @@ final class FinderAliasRecordModel {
 
 enum SeedData {
     static func seedIfNeeded(context: ModelContext) throws {
-        try seedIfNeeded(
-            context: context,
-            workspaces: context.fetch(FetchDescriptor<WorkspaceModel>()),
-            resources: context.fetch(FetchDescriptor<ResourcePinModel>()),
-            snippets: context.fetch(FetchDescriptor<SnippetModel>()),
-            canvases: context.fetch(FetchDescriptor<CanvasModel>()),
-            nodes: context.fetch(FetchDescriptor<CanvasNodeModel>())
-        )
-    }
-
-    static func seedIfNeeded(
-        context: ModelContext,
-        workspaces: [WorkspaceModel],
-        resources: [ResourcePinModel],
-        snippets: [SnippetModel],
-        canvases: [CanvasModel],
-        nodes: [CanvasNodeModel]
-    ) throws {
-        guard workspaces.isEmpty, snippets.isEmpty, resources.isEmpty, canvases.isEmpty, nodes.isEmpty else { return }
+        // A populated store is the common path. Never fetch entire libraries just to
+        // decide whether to insert the first-launch examples.
+        func containsAny<Model: PersistentModel>(_ type: Model.Type) throws -> Bool {
+            var request = FetchDescriptor<Model>()
+            request.fetchLimit = 1
+            return try !context.fetch(request).isEmpty
+        }
+        guard try !containsAny(WorkspaceModel.self),
+              try !containsAny(SnippetModel.self),
+              try !containsAny(ResourcePinModel.self),
+              try !containsAny(CanvasModel.self),
+              try !containsAny(CanvasNodeModel.self) else { return }
 
         let workspace = WorkspaceModel(title: "Qiushan Studio", sortIndex: 0)
         let prompt = SnippetModel(title: "Summarize Notes", kind: .prompt, body: "Summarize these notes into decisions, open questions, and next actions.", details: "General writing prompt", tags: ["writing"], scope: .global)

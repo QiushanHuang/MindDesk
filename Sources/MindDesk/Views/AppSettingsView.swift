@@ -66,7 +66,7 @@ struct AppSettingsView: View {
     }
 }
 
-private struct GeneralSettingsPane: View {
+struct GeneralSettingsPane: View {
     @AppStorage(AppPreferenceKeys.startupDestination) private var startupDestinationRaw = AppPreferenceDefaults.startupDestination
     @AppStorage(AppPreferenceKeys.workspaceOpenDestination) private var workspaceOpenDestinationRaw = AppPreferenceDefaults.workspaceOpenDestination
 
@@ -99,11 +99,11 @@ private struct GeneralSettingsPane: View {
             Section {
                 SettingsInfoRow(
                     title: "Language",
-                    value: "Automatic (macOS)",
-                    description: "MindDesk currently follows the app bundle and system language. A manual language switch is intentionally not exposed until runtime localization is complete."
+                    value: "English",
+                    description: "The interface is in English. Dates and numbers use your Mac’s regional settings."
                 )
             } header: {
-                Text("Localization")
+                Text("Language & Region")
             }
 
             Section {
@@ -151,7 +151,7 @@ private struct GeneralSettingsPane: View {
     }
 }
 
-private struct AppearanceSettingsPane: View {
+struct AppearanceSettingsPane: View {
     @AppStorage(AppPreferenceKeys.appearanceMode) private var appearanceModeRaw = AppPreferenceDefaults.appearanceMode
     @AppStorage(AppPreferenceKeys.interfaceTextScale) private var interfaceTextScaleRaw = AppPreferenceDefaults.interfaceTextScale
     @AppStorage(AppPreferenceKeys.interfaceDensity) private var interfaceDensityRaw = AppPreferenceDefaults.interfaceDensity
@@ -214,7 +214,7 @@ private struct AppearanceSettingsPane: View {
     }
 }
 
-private struct CanvasSettingsPane: View {
+struct CanvasSettingsPane: View {
     @AppStorage(CanvasScrollZoomDirectionSettingsDescriptor.preferenceKey) private var scrollZoomDirectionRaw = AppPreferenceDefaults.canvasScrollZoomDirection
     @AppStorage(AppPreferenceKeys.canvasDefaultZoomPercent) private var canvasDefaultZoomPercent = AppPreferenceDefaults.canvasDefaultZoomPercent
     @AppStorage(AppPreferenceKeys.canvasConnectSingleShot) private var canvasConnectSingleShot = AppPreferenceDefaults.canvasConnectSingleShot
@@ -304,7 +304,7 @@ private struct CanvasSettingsPane: View {
     }
 }
 
-private struct WorkspaceTaskSettingsPane: View {
+struct WorkspaceTaskSettingsPane: View {
     @AppStorage(AppPreferenceKeys.workspaceCanvasTodoPanelDefaultOpen) private var workspaceCanvasTodoPanelDefaultOpen = AppPreferenceDefaults.workspaceCanvasTodoPanelDefaultOpen
     @AppStorage(AppPreferenceKeys.workspaceCanvasTodoDoneColumnDefaultOpen) private var workspaceCanvasTodoDoneColumnDefaultOpen = AppPreferenceDefaults.workspaceCanvasTodoDoneColumnDefaultOpen
 
@@ -321,7 +321,7 @@ private struct WorkspaceTaskSettingsPane: View {
     }
 }
 
-private struct DataSettingsPane: View {
+struct DataSettingsPane: View {
     @AppStorage(AppPreferenceKeys.manifestExportScope) private var manifestExportScopeRaw = AppPreferenceDefaults.manifestExportScope
     @AppStorage(AppPreferenceKeys.manifestExportIncludesUsageDates) private var manifestExportIncludesUsageDates = AppPreferenceDefaults.manifestExportIncludesUsageDates
 
@@ -424,66 +424,58 @@ struct MindDeskHelpCenterView: View {
     @SceneStorage("minddesk.help.searchText") private var searchText = ""
     @SceneStorage("minddesk.help.selectedTopicID") private var selectedTopicID = MindDeskHelpCenterWindow.defaultTopicID
 
-    private var topics: [MindDeskHelpTopic] {
-        MindDeskHelpSearch.results(for: searchText, in: MindDeskHelpCatalog.defaultTopics, limit: 24)
+    var body: some View {
+        HelpBrowser(searchText: $searchText, selectedTopicID: $selectedTopicID)
     }
+}
 
-    private var selectedTopic: MindDeskHelpTopic? {
-        MindDeskHelpCenterSelectionPolicy.selectedTopic(
-            selectedTopicID: selectedTopicID,
-            visibleTopics: topics
-        )
-    }
+struct HelpBrowser: View {
+    @Binding var searchText: String
+    @Binding var selectedTopicID: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TextField(MindDeskHelpCenterWindow.searchPlaceholder, text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel(MindDeskHelpCenterWindow.searchPlaceholder)
-
-            HStack(spacing: 12) {
-                List(selection: $selectedTopicID) {
-                    ForEach(topics) { topic in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(topic.title)
-                                .font(.body)
-                            Text(topic.summary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+        let topics = MindDeskHelpSearch.results(for: searchText, in: MindDeskHelpCatalog.defaultTopics, limit: 24)
+        let selectedTopic = MindDeskHelpCenterSelectionPolicy.selectedTopic(
+            selectedTopicID: selectedTopicID, visibleTopics: topics
+        )
+        VStack(alignment: .leading, spacing: 14) {
+            LibrarySearchField(prompt: MindDeskHelpCenterWindow.searchPlaceholder, text: $searchText)
+            if let selectedTopic {
+                HStack(spacing: 18) {
+                    List(selection: $selectedTopicID) {
+                        ForEach(topics) { topic in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(topic.title).font(.body.weight(.medium))
+                                Text(topic.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(3)
+                            }
+                            .padding(.vertical, 5)
+                            .tag(MindDeskHelpCenterSelectionPolicy.rowSelectionTag(for: topic))
                         }
-                        .padding(.vertical, 3)
-                        .tag(MindDeskHelpCenterSelectionPolicy.rowSelectionTag(for: topic))
                     }
-                }
-                .frame(minWidth: 230, idealWidth: 260, maxWidth: 300)
-
-                Divider()
-
-                ScrollView {
-                    if let selectedTopic {
+                    .frame(minWidth: 180, idealWidth: 216, maxWidth: 240)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    ScrollView {
                         HelpTopicDetail(topic: selectedTopic)
-                    } else {
-                        Text("No help topics match this search.")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .id(selectedTopic.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView {
+                    Label("No matching topics", systemImage: "magnifyingglass")
+                } actions: {
+                    Button("Clear Search") { searchText = "" }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear(perform: normalizeSelection)
-        .onChange(of: searchText) { _, _ in
-            normalizeSelection()
+        .onChange(of: topics.map(\.id), initial: true) { _, _ in
+            let normalized = MindDeskHelpCenterSelectionPolicy.normalizedSelection(selectedTopicID, visibleTopics: topics)
+            if selectedTopicID != normalized { selectedTopicID = normalized }
         }
-    }
-
-    private func normalizeSelection() {
-        selectedTopicID = MindDeskHelpCenterSelectionPolicy.normalizedSelection(
-            selectedTopicID,
-            visibleTopics: topics
-        )
     }
 }
 
@@ -555,6 +547,8 @@ private struct SettingsPathRow: View {
             Button("Reveal") {
                 reveal(url)
             }
+            .accessibilityLabel("Reveal \(title) in Finder")
+            .help(url.path)
         }
     }
 
@@ -574,59 +568,78 @@ private struct SettingsPathRow: View {
 
 private struct HelpTopicDetail: View {
     let topic: MindDeskHelpTopic
-    let readerSections: [MindDeskHelpTopicReaderSection]
-
-    init(topic: MindDeskHelpTopic) {
-        self.topic = topic
-        readerSections = MindDeskHelpCenterWindow.readerSections(for: topic)
-    }
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(topic.title)
-                .font(.title3.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-
-            Text(topic.category.settingsTitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Text(topic.summary)
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
-
-            ForEach(readerSections) { section in
-                VStack(alignment: .leading, spacing: 4) {
-                    if readerSections.count > 1 {
-                        Text(section.title)
-                            .font(.headline)
-                            .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 14) {
+            Text(topic.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(topic.summary).fixedSize(horizontal: false, vertical: true)
+            switch topic.id {
+            case "settings-defaults":
+                helpHeading("Keyboard shortcuts")
+                shortcut("New workspace", "⌘N")
+                shortcut("Quick Open", "⌘K")
+                shortcut("Workspace views", "⌥⌘1 – 5")
+                shortcut("New task on the task board", "⇧⌘T")
+                shortcut("Settings", "⌘,")
+                helpHeading("Returning to a project")
+                Text("Choose the first screen and the tab that opens with each workspace in General. Reordering the sidebar leaves your recent projects in place.")
+                Text("Reset All Settings restores preferences. Your records, exports and recovery files stay in place.")
+            case "canvas-performance":
+                helpHeading("On the canvas")
+                shortcut("Select, Connect, Box Select", "⌘1 – 3")
+                shortcut("Add or remove a selection", "Shift-click")
+                shortcut("Quick note", "⇧⌘N")
+                shortcut("Zoom in or out", "⌘+ / ⌘−")
+                shortcut("Reset zoom", "⌘0")
+                helpHeading("When a map feels slow")
+                Text("Use Fit Selection to focus on fewer cards. Set Link flow to Off to stop moving links. Reduce Motion, Low Power Mode, or an inactive window can pause them automatically.")
+                Text("Zoom Save Timing changes when the view is saved after a gesture. You can change link animation separately in Canvas settings.")
+            case "import-export":
+                helpHeading("Move a project")
+                shortcut("Import a manifest", "⇧⌘I")
+                shortcut("Export a manifest", "⇧⌘E")
+                Text("Choose Complete Workspace Map to include tasks and canvases. Global Library Only keeps shared resources and snippets. Both may include private text and paths.")
+                Text("Original files and access permissions stay on this Mac. Use Reconnect to choose the matching file or folder after importing.")
+                helpHeading("Workweft")
+                Text("Use Workbench → Workweft Canvas Bridge to exchange paired layouts. A manifest excludes paired canvases. Keep a raw database backup to preserve the pairing.")
+            default:
+                EmptyView()
+            }
+            Divider()
+            DisclosureGroup("Technical details", isExpanded: $expanded) {
+                if expanded {
+                    let sections = MindDeskHelpCenterWindow.readerSections(for: topic)
+                    ForEach(sections) { section in
+                        Text(verbatim: section.bodyMarkdown)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 8)
                     }
-
-                    Text(verbatim: section.bodyMarkdown)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.trailing, 8)
+        .padding(.trailing, 12)
+        .padding(.bottom)
     }
-}
 
-private extension MindDeskHelpCategory {
-    var settingsTitle: String {
-        switch self {
-        case .settings:
-            "Settings"
-        case .canvas:
-            "Canvas"
-        case .data:
-            "Data"
-        default:
-            "Other"
+    private func helpHeading(_ title: String) -> some View {
+        Text(title).font(.headline).accessibilityAddTraits(.isHeader).padding(.top, 3)
+    }
+
+    private func shortcut(_ action: String, _ keys: String) -> some View {
+        HStack {
+            Text(action).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Text(keys).font(.callout.weight(.medium)).fixedSize()
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
         }
+        .accessibilityElement(children: .combine)
     }
 }
 

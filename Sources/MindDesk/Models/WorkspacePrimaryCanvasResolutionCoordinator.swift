@@ -150,8 +150,8 @@ extension WorkspaceWindowScopeController {
         onTerminalOutcome: @escaping WorkspacePrimaryCanvasTerminalCallback = { _ in },
         onOperationHandoff: @escaping WorkspacePrimaryCanvasHandoffCallback = { _ in }
     ) -> Foundation.UUID? {
-        guard primaryResolution == .missing,
-              primaryCanvasResolutionSlot == nil,
+        guard primaryResolution == .missing || primaryCanvasRecoverableError != nil,
+              boundCanvas == nil, primaryCanvasResolutionSlot == nil,
               let focus = pendingFocus
         else {
             return nil

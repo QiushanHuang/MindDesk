@@ -389,9 +389,6 @@ public enum WorkspaceReentryBriefPolicy {
         let workspaceEdges = edges.filter { canvasIds.contains($0.canvasId) }
 
         let workspaceTodos = todos.filter { $0.workspaceId == workspace.id }
-        let openTodos = workspaceTodos.filter { !$0.isCompleted }
-        let overdueTaskCount = openTodos.filter { isOverdue($0, now: now) }.count
-        let dueSoonTaskCount = openTodos.filter { isDueSoon($0, now: now) }.count
         let budgetDecision = WorkspaceReentryBriefBudgetPolicy.decision(
             stats: WorkspaceReentryBriefInputStats(
                 nodeCount: workspaceNodes.count,
@@ -399,44 +396,23 @@ public enum WorkspaceReentryBriefPolicy {
                 todoCount: workspaceTodos.count
             )
         )
-        let isLargeDataDegraded = budgetDecision.mode == .countsOnly
-
-        if isLargeDataDegraded {
-            let resourceIssueCount = degradedResourceIssueCount(
-                workspaceId: workspace.id,
-                resources: resources,
-                openTodos: openTodos
-            )
-            return WorkspaceReentryBrief(
-                workspaceId: workspace.id,
-                badges: badges(
-                    openTaskCount: openTodos.count,
-                    overdueTaskCount: overdueTaskCount,
-                    dueSoonTaskCount: dueSoonTaskCount,
-                    resourceIssueCount: resourceIssueCount,
-                    limit: badgeLimit
-                ),
-                nextTaskIds: [],
-                resourceIssueIds: [],
-                recentSnippetIds: [],
-                canvasSummary: degradedCanvasSummary(
-                    canvases: workspaceCanvases,
-                    nodes: workspaceNodes,
-                    edges: workspaceEdges
-                ),
-                openTaskCount: openTodos.count,
-                overdueTaskCount: overdueTaskCount,
-                dueSoonTaskCount: dueSoonTaskCount,
-                resourceIssueCount: resourceIssueCount,
-                unresolvedReferenceCount: 0,
-                isLargeDataDegraded: true,
-                budgetDecision: budgetDecision
+        if budgetDecision.mode == .countsOnly {
+            return countsOnlyBrief(
+                workspaceID: workspace.id, resources: resources, workspaceTodos: workspaceTodos,
+                canvasSummary: degradedCanvasSummary(canvases: workspaceCanvases, nodes: workspaceNodes, edges: workspaceEdges),
+                budget: budgetDecision, now: now, badgeLimit: badgeLimit
             )
         }
 
+        let openTodos = workspaceTodos.filter { !$0.isCompleted }
+        let days = TaskDueDays(now: now)
+        let overdueTaskCount = openTodos.lazy.filter { days.bucket(for: $0.dueAt) == .overdue }.count
+        let dueSoonTaskCount = openTodos.lazy.filter { days.bucket(for: $0.dueAt) == .soon }.count
         referenceResolutionProbe?()
-        let nodeIdsByCanvasId = Dictionary(grouping: workspaceNodes, by: \.canvasId)
-            .mapValues { Set($0.map(\.id)) }
+        var nodeIdsByCanvasId = [String: Set<String>]()
+        for node in workspaceNodes {
+            nodeIdsByCanvasId[node.canvasId, default: []].insert(node.id)
+        }
 
         let resourcesById = Dictionary(resources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let snippetsById = Dictionary(snippets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -485,7 +461,7 @@ public enum WorkspaceReentryBriefPolicy {
         return WorkspaceReentryBrief(
             workspaceId: workspace.id,
             badges: badges,
-            nextTaskIds: cappedIDs(openTodos.sorted { compareTodos($0, $1, now: now) }, limit: taskLimit),
+            nextTaskIds: cappedIDs(openTodos.sorted { compareTodos($0, $1, days: days) }, limit: taskLimit),
             resourceIssueIds: cappedIDs(resourceIssues, limit: resourceIssueLimit),
             recentSnippetIds: cappedIDs(
                 recentSnippets(workspaceId: workspace.id, snippets: snippets, nodes: workspaceNodes),
@@ -499,6 +475,39 @@ public enum WorkspaceReentryBriefPolicy {
             unresolvedReferenceCount: unresolvedReferenceCount,
             isLargeDataDegraded: false,
             budgetDecision: budgetDecision
+        )
+    }
+
+    /// When the model layer already measured a large graph, it can pass the aggregate
+    /// without materializing a second copy of every node, endpoint and edge.
+    package static func countsOnlyBrief(
+        workspaceID: String,
+        resources: [WorkspaceReentryResourceRecord],
+        workspaceTodos: [WorkspaceReentryTodoRecord],
+        canvasSummary: WorkspaceReentryCanvasSummary,
+        budget: WorkspaceReentryBriefBudgetDecision,
+        now: Date,
+        badgeLimit: Int = 2
+    ) -> WorkspaceReentryBrief {
+        precondition(budget.mode == .countsOnly)
+        let openTodos = workspaceTodos.filter { !$0.isCompleted }
+        let days = TaskDueDays(now: now)
+        let overdueTaskCount = openTodos.lazy.filter { days.bucket(for: $0.dueAt) == .overdue }.count
+        let dueSoonTaskCount = openTodos.lazy.filter { days.bucket(for: $0.dueAt) == .soon }.count
+        let resourceIssueCount = degradedResourceIssueCount(
+            workspaceId: workspaceID, resources: resources, openTodos: openTodos
+        )
+        return WorkspaceReentryBrief(
+            workspaceId: workspaceID,
+            badges: badges(
+                openTaskCount: openTodos.count, overdueTaskCount: overdueTaskCount,
+                dueSoonTaskCount: dueSoonTaskCount, resourceIssueCount: resourceIssueCount, limit: badgeLimit
+            ),
+            nextTaskIds: [], resourceIssueIds: [], recentSnippetIds: [],
+            canvasSummary: canvasSummary, openTaskCount: openTodos.count,
+            overdueTaskCount: overdueTaskCount, dueSoonTaskCount: dueSoonTaskCount,
+            resourceIssueCount: resourceIssueCount, unresolvedReferenceCount: 0,
+            isLargeDataDegraded: true, budgetDecision: budget
         )
     }
 
@@ -521,7 +530,7 @@ public enum WorkspaceReentryBriefPolicy {
         edges: [WorkspaceReentryCanvasEdgeRecord],
         nodeIdsByCanvasId: [String: Set<String>]
     ) -> WorkspaceReentryCanvasSummary {
-        let validLinkCount = edges.filter { edge in
+        let validLinkCount = edges.lazy.filter { edge in
             let nodeIds = nodeIdsByCanvasId[edge.canvasId, default: []]
             return nodeIds.contains(edge.sourceNodeId) && nodeIds.contains(edge.targetNodeId)
         }.count
@@ -674,10 +683,10 @@ public enum WorkspaceReentryBriefPolicy {
     private static func compareTodos(
         _ lhs: WorkspaceReentryTodoRecord,
         _ rhs: WorkspaceReentryTodoRecord,
-        now: Date
+        days: TaskDueDays
     ) -> Bool {
-        let lhsBucket = todoBucket(lhs, now: now)
-        let rhsBucket = todoBucket(rhs, now: now)
+        let lhsBucket = days.bucket(for: lhs.dueAt).rawValue
+        let rhsBucket = days.bucket(for: rhs.dueAt).rawValue
         if lhsBucket != rhsBucket { return lhsBucket < rhsBucket }
         if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
         if lhs.sortIndex != rhs.sortIndex { return lhs.sortIndex < rhs.sortIndex }
@@ -711,23 +720,6 @@ public enum WorkspaceReentryBriefPolicy {
             return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
         }
         return lhs.id < rhs.id
-    }
-
-    private static func todoBucket(_ todo: WorkspaceReentryTodoRecord, now: Date) -> Int {
-        guard let dueAt = todo.dueAt else { return 2 }
-        if dueAt < now { return 0 }
-        if dueAt <= now.addingTimeInterval(24 * 60 * 60) { return 1 }
-        return 2
-    }
-
-    private static func isOverdue(_ todo: WorkspaceReentryTodoRecord, now: Date) -> Bool {
-        guard let dueAt = todo.dueAt else { return false }
-        return dueAt < now
-    }
-
-    private static func isDueSoon(_ todo: WorkspaceReentryTodoRecord, now: Date) -> Bool {
-        guard let dueAt = todo.dueAt else { return false }
-        return dueAt >= now && dueAt <= now.addingTimeInterval(24 * 60 * 60)
     }
 
     private static func isVisible(_ resource: WorkspaceReentryResourceRecord, in workspaceId: String) -> Bool {

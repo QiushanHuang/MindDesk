@@ -40,6 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           ./script/verify_release_worktree.sh
+          ./script/verify_release_metadata.sh
           test -z "$(git status --short)"
           echo "SOURCE_HEAD=$(git rev-parse HEAD)" >>"$GITHUB_ENV"
           ./script/verify_s0_private_canvas.sh --repo-root "$GITHUB_WORKSPACE" --package-manifest-only
@@ -51,8 +52,8 @@ jobs:
           scratch="$(mktemp -d "$RUNNER_TEMP/minddesk-release-direct.XXXXXX")"
           evidence="$(mktemp -d "$RUNNER_TEMP/minddesk-release-evidence.XXXXXX")"
           trap 'rm -rf -- "$scratch" "$evidence"' EXIT
-          swift build --package-path "$GITHUB_WORKSPACE" --scratch-path "$scratch" -c release
-          bin_dir="$(swift build --package-path "$GITHUB_WORKSPACE" --scratch-path "$scratch" -c release --show-bin-path)"
+          swift build --build-system native --package-path "$GITHUB_WORKSPACE" --scratch-path "$scratch" -c release
+          bin_dir="$(swift build --build-system native --package-path "$GITHUB_WORKSPACE" --scratch-path "$scratch" -c release --show-bin-path)"
           description="$(find -P "$scratch" -type f -path '*/release/description.json' -print -quit)"
           ./script/verify_s0_private_canvas.sh --repo-root "$GITHUB_WORKSPACE" --scratch-path "$scratch" \
             --configuration release --build-description "$description" --evidence-dir "$evidence" --binary "$bin_dir/MindDesk"

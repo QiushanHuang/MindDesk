@@ -39,7 +39,7 @@ final class CoreBehaviorTests: XCTestCase {
             workingDirectory: "/tmp/My Folder"
         )
 
-        XCTAssertEqual(prefillCommand, "cd -- '/tmp/My Folder' && swift test ; swift build")
+        XCTAssertEqual(prefillCommand, "cd -- '/tmp/My Folder' && builtin eval -- $'  swift test\\n\\nswift build  '")
         XCTAssertFalse(prefillCommand.contains("\n"))
         XCTAssertFalse(prefillCommand.contains("\r"))
         XCTAssertEqual(

@@ -2,6 +2,25 @@ import XCTest
 @testable import MindDeskCore
 
 final class TodoBoardSplitLayoutTests: XCTestCase {
+    func testShortInspectorWidthMakesRoomForTaskTextAndTallPanelKeepsGroupsVisible() {
+        XCTAssertFalse(TodoBoardSplitLayout.stacksColumns(width: 480, height: 120))
+        let short = TodoBoardSplitLayout(availableWidth: 470)
+        XCTAssertTrue(TodoBoardSplitLayout.usesGroupMenu(openContentWidth: short.openWidth(ratio: 0.5) - 16))
+        XCTAssertTrue(TodoBoardSplitLayout.stacksColumns(width: 660, height: 280))
+        XCTAssertFalse(TodoBoardSplitLayout.usesGroupMenu(openContentWidth: 660 - 16))
+        XCTAssertFalse(TodoBoardSplitLayout.stacksColumns(width: 900, height: 360))
+    }
+
+    func testInvalidPreferenceAndInterruptedGestureCannotPropagateNonfiniteWidths() {
+        let layout = TodoBoardSplitLayout(availableWidth: 1_000)
+        XCTAssertEqual(layout.openWidth(ratio: .nan), 500)
+        var drag = TodoBoardSplitDragState()
+        XCTAssertEqual(drag.update(translation: .nan, displayedOpenWidth: .nan, layout: layout), 0.5)
+        XCTAssertEqual(drag.update(translation: 20, displayedOpenWidth: 500, layout: layout), 0.52, accuracy: 0.0001)
+        XCTAssertEqual(drag.update(translation: .infinity, displayedOpenWidth: 520, layout: layout), 0.52, accuracy: 0.0001)
+        XCTAssertEqual(drag.update(translation: 25, displayedOpenWidth: 520, layout: layout), 0.525, accuracy: 0.0001)
+    }
+
     func testReversingFromUpperBoundaryRespondsToFirstPointerMovement() {
         let layout = TodoBoardSplitLayout(availableWidth: 1_000)
         var drag = TodoBoardSplitDragState()

@@ -208,6 +208,32 @@ final class ManifestImportServiceTests: XCTestCase {
         }
     }
 
+    func testCancelledManifestReadCannotContinueFromMetadataToBytesOrDecodePartialData() async {
+        let metadata = manifestURLMetadata(byteCount: 1)
+        for cancelInMetadata in [true, false] {
+            let operation = Task {
+                let service = ImportExportService(manifestURLRead: .init(
+                    metadataSize: { _ in
+                        if cancelInMetadata { withUnsafeCurrentTask { $0?.cancel() } }
+                        return metadata
+                    },
+                    cappedRead: { _, _, _ in
+                        if cancelInMetadata { throw ManifestURLReadTestError.unexpectedRead }
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        return Data([0])
+                    }
+                ))
+                return try service.decodeManifest(from: URL(fileURLWithPath: "/Demo/fixture.json"))
+            }
+            do {
+                _ = try await operation.value
+                XCTFail("Cancelled reads must not produce importable records")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+        }
+    }
+
     func testContentViewDelegatesURLManifestLoadingToImportExportService() throws {
         let contentViewSource = try repositorySource("Sources/MindDesk/Views/ContentView.swift")
         let loadManifestSource = try functionSource(
@@ -218,9 +244,8 @@ final class ManifestImportServiceTests: XCTestCase {
             normalizedSource(loadManifestSource),
             normalizedSource("""
             nonisolated private static func loadManifest(from url: URL) async throws -> ExportManifest {
-                try await Task.detached(priority: .userInitiated) {
-                    try ImportExportService().decodeManifest(from: url)
-                }.value
+                try Task.checkCancellation()
+                return try ImportExportService().decodeManifest(from: url)
             }
             """)
         )
@@ -242,7 +267,7 @@ final class ManifestImportServiceTests: XCTestCase {
         let normalizedImport = normalizedSource(importManifestSource)
         XCTAssertTrue(
             normalizedImport.contains(
-                "let manifest: ExportManifest do { manifest = try await Self.loadManifest(from: url) } catch { setStatus(error.localizedDescription) return } do { let summary = try ManifestImportService().importRecords"
+                "let manifest: ExportManifest do { manifest = try await Self.loadManifest(from: url) try Task.checkCancellation() } catch is CancellationError { return } catch { setStatus(error.localizedDescription) return } do { let summary = try ManifestImportService().importRecords"
             )
         )
         let importerRange = try XCTUnwrap(

@@ -61,7 +61,8 @@ final class OrganizationApplyTests: XCTestCase {
         let undo = UndoManager()
         undo.groupsByEvent = false
         undo.beginUndoGrouping()
-        try OrganizationApplyService.apply(proposal, request: request, selection: selection, canvas: canvas, context: context, undoManager: undo)
+        let destination = try OrganizationApplyService.apply(proposal, request: request, selection: selection, canvas: canvas, context: context, undoManager: undo)
+        XCTAssertNil(destination)
         undo.endUndoGrouping()
         XCTAssertEqual(try context.fetch(FetchDescriptor<CanvasNodeModel>()).count, 2)
         XCTAssertEqual(node.body, "Original")
@@ -133,5 +134,119 @@ final class OrganizationApplyTests: XCTestCase {
         XCTAssertTrue(tasks.first { $0.title == "Follow up" }?.details.contains("Meeting") == true)
         undo.undo()
         XCTAssertEqual(try context.fetch(FetchDescriptor<WorkspaceTodoModel>()).map(\.title), ["Keep me"])
+    }
+
+    func testTaskOrderAppendsWithinWorkspaceAndUndoPreservesSubsequentEdits() throws {
+        let context = try context()
+        let canvas = CanvasModel(workspaceId: "w")
+        let source = CanvasNodeModel(id: "source", canvasId: canvas.id, title: "", nodeType: .note, x: 0, y: 0)
+        context.insert(canvas)
+        context.insert(source)
+        context.insert(WorkspaceTodoModel(workspaceId: "w", title: "Existing", sortIndex: 8))
+        context.insert(WorkspaceTodoModel(workspaceId: "other", title: "Other workspace", sortIndex: 900))
+        try context.save()
+        let selection = OrganizationSelection(canvas: canvas, nodes: [source])
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        undo.beginUndoGrouping()
+        var warning: String?
+        let tasks = ["Task B", "Task A"].map { OrganizationTask(title: $0, details: "", sourceCardIDs: ["source"]) }
+        let destination = try OrganizationApplyService.apply(
+            .init(summary: "", groups: [], tasks: tasks), request: selection.request(intent: .extractTasks),
+            selection: selection, canvas: canvas, context: context, undoManager: undo, onUndoError: { warning = $0 }
+        )
+        undo.endUndoGrouping()
+        let created = try context.fetch(FetchDescriptor<WorkspaceTodoModel>(sortBy: [SortDescriptor(\.sortIndex)]))
+            .filter { $0.title.hasPrefix("Task") }
+        XCTAssertEqual(created.map(\.sortIndex), [9, 10])
+        XCTAssertEqual(created.map(\.title), ["Task B", "Task A"])
+        let first = try XCTUnwrap(created.first)
+        XCTAssertEqual(destination, first.id)
+        XCTAssertEqual(first.details, "Source cards: Untitled card")
+        let custom = WorkspaceTodoGroupModel(workspaceId: "w", title: "Reading")
+        let inbox = WorkspaceTodoGroupModel(workspaceId: "w", title: "Default")
+        let board = TodoBoardProjection(groups: [custom, inbox], todos: created, resources: [],
+                                        selectedID: custom.id, defaultID: inbox.id, showsDone: false,
+                                        targetTaskID: destination)
+        XCTAssertEqual(board.groups.selected?.id, inbox.id)
+        XCTAssertEqual(board.open.map(\.id), created.map(\.id))
+        XCTAssertEqual(board.target?.id, first.id)
+        XCTAssertNil(first.groupId)
+        first.title = "Updated later"
+        try context.save()
+        undo.undo()
+        XCTAssertNotNil(warning)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<WorkspaceTodoModel>()), 4)
+        XCTAssertFalse(context.hasChanges)
+    }
+
+    func testUndoDoesNotDeleteASummaryNowLinkedToAnotherCard() throws {
+        let context = try context()
+        let canvas = CanvasModel(workspaceId: "w")
+        let source = CanvasNodeModel(canvasId: canvas.id, title: "A", nodeType: .note, x: 0, y: 0)
+        context.insert(canvas)
+        context.insert(source)
+        try context.save()
+        let selection = OrganizationSelection(canvas: canvas, nodes: [source])
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        undo.beginUndoGrouping()
+        var warning: String?
+        try OrganizationApplyService.apply(
+            .init(summary: "Summary", groups: [], tasks: []), request: selection.request(intent: .summarize),
+            selection: selection, canvas: canvas, context: context, undoManager: undo, onUndoError: { warning = $0 }
+        )
+        undo.endUndoGrouping()
+        let summary = try XCTUnwrap(context.fetch(FetchDescriptor<CanvasNodeModel>()).first { $0.id != source.id })
+        context.insert(CanvasEdgeModel(canvasId: canvas.id, sourceNodeId: source.id, targetNodeId: summary.id))
+        try context.save()
+        undo.undo()
+        XCTAssertNotNil(warning)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<CanvasNodeModel>()), 2)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<CanvasEdgeModel>()), 1)
+        XCTAssertFalse(context.hasChanges)
+    }
+
+    func testUndoAfterMovingAndRestoringASummaryIgnoresTimestampOnly() throws {
+        let context = try context()
+        let canvas = CanvasModel(workspaceId: "w")
+        let source = CanvasNodeModel(canvasId: canvas.id, title: "A", nodeType: .note, x: 0, y: 0)
+        context.insert(canvas)
+        context.insert(source)
+        try context.save()
+        let selection = OrganizationSelection(canvas: canvas, nodes: [source])
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        undo.beginUndoGrouping()
+        var warning: String?
+        try OrganizationApplyService.apply(
+            .init(summary: "Summary", groups: [], tasks: []), request: selection.request(intent: .summarize),
+            selection: selection, canvas: canvas, context: context, undoManager: undo, onUndoError: { warning = $0 }
+        )
+        undo.endUndoGrouping()
+        let summary = try XCTUnwrap(context.fetch(FetchDescriptor<CanvasNodeModel>()).first { $0.id != source.id })
+        let original = CanvasNodeDragStart(x: summary.x, y: summary.y, parentNodeId: summary.parentNodeId)
+        let changes = CanvasLayoutChanges(nodes: [summary.id: original], bends: [])
+        let originalDate = summary.updatedAt
+        summary.x += 100
+        summary.updatedAt = .now
+        try context.save()
+        let canvasID = canvas.id
+        undo.beginUndoGrouping()
+        undo.registerUndo(withTarget: context) { model in
+            MainActor.assumeIsolated {
+                do {
+                    _ = try changes.restore(in: model, canvasID: canvasID)
+                    try model.save()
+                } catch { XCTFail(error.localizedDescription) }
+            }
+        }
+        undo.endUndoGrouping()
+        undo.undo()
+        XCTAssertEqual(summary.x, original.x)
+        XCTAssertNotEqual(summary.updatedAt, originalDate)
+        undo.undo()
+        XCTAssertNil(warning)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<CanvasNodeModel>()).map(\.id), [source.id])
     }
 }

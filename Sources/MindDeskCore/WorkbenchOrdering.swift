@@ -1874,7 +1874,7 @@ public struct AliasObjectReference: Equatable, Sendable {
     }
 }
 
-public enum ResourceUsageKind: Equatable, Sendable {
+public enum ResourceUsageKind: Hashable, Sendable {
     case workspaceResource
     case canvasNode
     case todo
@@ -1896,10 +1896,14 @@ public struct ResourceUsageRecord: Equatable, Sendable {
 
 public enum ResourceRelationshipSearchTermPolicy {
     public static func terms(for usages: [ResourceUsageRecord]) -> [String] {
+        terms(forKinds: Set(usages.map(\.kind)))
+    }
+
+    public static func terms(forKinds kinds: Set<ResourceUsageKind>) -> [String] {
         var terms: [String] = []
         var seen: Set<String> = []
         for kind in [.canvasNode, .todo, .snippetWorkingDirectory, .alias] as [ResourceUsageKind] {
-            guard usages.contains(where: { $0.kind == kind }) else { continue }
+            guard kinds.contains(kind) else { continue }
             for term in searchTerms(for: kind) where seen.insert(term).inserted {
                 terms.append(term)
             }
@@ -2560,13 +2564,58 @@ public struct QuickOpenRecord: Equatable, Identifiable, Sendable {
 }
 
 public enum QuickOpenIndex {
-    private struct SearchRecord {
-        let offset: Int
-        let record: QuickOpenRecord
-        let title: String
-        let subtitle: String
-        let kind: String
-        let relatedSearchTerms: [String]
+    /// A sheet owns one immutable snapshot. Keep only offsets into it, never another copy
+    /// of every title, path and related term. Empty queries do no indexing.
+    public struct Session: Sendable {
+        private let records: [QuickOpenRecord]
+        private var previousTokens: [String] = []
+        private var previousKind: QuickOpenRecordKind?
+        private var matches: [Int] = []
+
+        public init(records: [QuickOpenRecord]) {
+            self.records = records
+        }
+
+        public mutating func results(
+            for query: String,
+            kind: QuickOpenRecordKind? = nil,
+            limit: Int = 12,
+            isCancelled: () -> Bool = { false }
+        ) -> [QuickOpenRecord] {
+            guard limit > 0, !isCancelled() else { return [] }
+            let tokens = query.lowercased().components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+            guard !tokens.isEmpty else {
+                previousTokens = []
+                matches = []
+                guard let kind else { return Array(records.prefix(limit)) }
+                return Array(records.lazy.filter { $0.kind == kind }.prefix(limit))
+            }
+            // Only narrow a complete candidate set. The previous top 20 may omit the new best hit.
+            let narrowing = !previousTokens.isEmpty && (previousKind == nil || previousKind == kind)
+                && tokens.count >= previousTokens.count
+                && zip(tokens, previousTokens).allSatisfy { $0.hasPrefix($1) }
+            let count = narrowing ? matches.count : records.count
+            var next = [Int]()
+            var best = [(offset: Int, score: Int)]()
+            for index in 0..<count {
+                if index.isMultiple(of: 64), isCancelled() { return [] }
+                let offset = narrowing ? matches[index] : index
+                let record = records[offset]
+                if let kind, record.kind != kind { continue }
+                guard let score = QuickOpenIndex.score(record, tokens: tokens) else { continue }
+                next.append(offset)
+                // Candidates arrive in catalog order. Equal scores always follow earlier hits.
+                if best.count == limit, score >= best[limit - 1].score { continue }
+                let insertion = best.firstIndex { $0.score > score } ?? best.count
+                best.insert((offset, score), at: insertion)
+                if best.count > limit { best.removeLast() }
+            }
+            guard !isCancelled() else { return [] }
+            previousTokens = tokens
+            previousKind = kind
+            matches = next
+            return best.map { records[$0.offset] }
+        }
     }
 
     public static func results(
@@ -2574,64 +2623,30 @@ public enum QuickOpenIndex {
         in records: [QuickOpenRecord],
         limit: Int = 12
     ) -> [QuickOpenRecord] {
-        let safeLimit = max(limit, 0)
-        guard safeLimit > 0 else { return [] }
-        let tokens = query
-            .lowercased()
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-        guard !tokens.isEmpty else {
-            return Array(records.prefix(safeLimit))
-        }
-        var best: [(offset: Int, score: Int, record: QuickOpenRecord)] = []
-        for (offset, record) in records.enumerated() {
-            let searchRecord = SearchRecord(
-                offset: offset,
-                record: record,
-                title: record.title.lowercased(),
-                subtitle: record.subtitle.lowercased(),
-                kind: record.kind.rawValue.lowercased(),
-                relatedSearchTerms: record.relatedSearchTerms.map { $0.lowercased() }
-            )
-            var totalScore = 0
-            for token in tokens {
-                guard let tokenScore = score(searchRecord, token: token) else {
-                    totalScore = Int.max
-                    break
-                }
-                totalScore += tokenScore
-            }
-            guard totalScore != Int.max else { continue }
-            let candidate = (searchRecord.offset, totalScore, searchRecord.record)
-            guard best.count < safeLimit || isBetter(candidate, than: best[best.count - 1]) else {
+        var session = Session(records: records)
+        return session.results(for: query, limit: limit)
+    }
+
+    private static func score(_ record: QuickOpenRecord, tokens: [String]) -> Int? {
+        let title = record.title.lowercased()
+        var subtitle: String?
+        var total = 0
+        for token in tokens {
+            if title == token { continue }
+            if title.hasPrefix(token) { total += 1; continue }
+            if title.contains(token) { total += 2; continue }
+            let detail = subtitle ?? record.subtitle.lowercased()
+            subtitle = detail
+            if detail.hasPrefix(token) { total += 3; continue }
+            if detail.contains(token) { total += 4; continue }
+            if record.kind.rawValue.lowercased().contains(token) { total += 5; continue }
+            if record.relatedSearchTerms.contains(where: { $0.lowercased().contains(token) }) {
+                total += 6
                 continue
             }
-            let insertionIndex = best.firstIndex { isBetter(candidate, than: $0) } ?? best.count
-            best.insert(candidate, at: insertionIndex)
-            if best.count > safeLimit {
-                best.removeLast()
-            }
+            return nil
         }
-        return best.map(\.record)
-    }
-
-    private static func score(_ searchRecord: SearchRecord, token: String) -> Int? {
-        if searchRecord.title == token { return 0 }
-        if searchRecord.title.hasPrefix(token) { return 1 }
-        if searchRecord.title.contains(token) { return 2 }
-        if searchRecord.subtitle.hasPrefix(token) { return 3 }
-        if searchRecord.subtitle.contains(token) { return 4 }
-        if searchRecord.kind.contains(token) { return 5 }
-        if searchRecord.relatedSearchTerms.contains(where: { $0.contains(token) }) { return 6 }
-        return nil
-    }
-
-    private static func isBetter(
-        _ lhs: (offset: Int, score: Int, record: QuickOpenRecord),
-        than rhs: (offset: Int, score: Int, record: QuickOpenRecord)
-    ) -> Bool {
-        if lhs.score != rhs.score { return lhs.score < rhs.score }
-        return lhs.offset < rhs.offset
+        return total
     }
 }
 

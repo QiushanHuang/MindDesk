@@ -77,6 +77,38 @@ final class WorkweftBridgeTests: XCTestCase {
         XCTAssertThrowsError(try doc.validate())
     }
 
+    func testDeepReverseHierarchyPropagatesHiddenAndStillRejectsCyclesAndInvalidParents() throws {
+        let nodes = (0..<1000).reversed().map { i in
+            WorkweftCanvasNode(id: "n\(i)", kind: "group", parentID: i == 0 ? nil : "n\(i - 1)",
+                               hidden: i == 0, title: "Group")
+        }
+        var document = WorkweftCanvasDocument(nodes: nodes)
+        XCTAssertNoThrow(try document.validate())
+        XCTAssertEqual(document.effectiveHiddenIDs.count, 1000)
+        document.nodes[999].parentID = "n998"
+        XCTAssertThrowsError(try document.validate())
+        XCTAssertEqual(document.effectiveHiddenIDs.count, 1000)
+        document.nodes[999].parentID = nil
+        document.nodes[999].kind = "note"
+        XCTAssertThrowsError(try document.validate())
+        document.nodes[999].kind = "group"
+        document.nodes[999].width = 0
+        XCTAssertThrowsError(try document.validate())
+    }
+
+    func testOneSidedMergeStillRejectsUnknownChoices() throws {
+        let initial = WorkweftCanvasDocument(nodes: [.init(id: "n", kind: "note", title: "Note")])
+        var updated = initial
+        updated.nodes[0].title = "Edited"
+        updated.viewport.zoom = 0.8
+        let result = try WorkweftBridgeMerge.preview(base: initial, local: initial, incoming: updated)
+        XCTAssertEqual(result.document, updated)
+        XCTAssertTrue(result.conflicts.isEmpty)
+        XCTAssertThrowsError(try WorkweftBridgeMerge.preview(
+            base: initial, local: initial, incoming: updated, choices: ["node:n:title": .incoming]
+        ))
+    }
+
     func testStructuralMergeHasExplicitWholeGraphResolution() throws {
         let base = WorkweftCanvasDocument(nodes: [.init(id: "g", kind: "group", title: "Group"), .init(id: "n", kind: "note", title: "Note")])
         var local = base, incoming = base

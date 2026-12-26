@@ -814,6 +814,28 @@ final class WorkspacePrimaryCanvasIntegrationTests: XCTestCase {
         XCTAssertEqual(controller.boundCanvas?.canvasID, "canvas-created")
     }
 
+    func testProvisionedCanvasUsesConfiguredBaselineAndNeverRescalesAnExistingCanvas() async throws {
+        let container = try ModelContainer(for: CanvasModel.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let scene = ModelContext(container)
+        let existing = CanvasModel(id: "original", workspaceId: "workspace-existing", zoom: 1.75)
+        scene.insert(existing)
+        try scene.save()
+        for (workspace, configured, expected) in [("default", 0.35, 0.35), ("double", 0.7, 0.7),
+                                                  ("invalid", Double.nan, 0.35), ("workspace-existing", 0.35, 1.75)] {
+            let controller = WorkspaceWindowScopeController()
+            let focus = controller.focus(workspaceID: workspace)
+            _ = try XCTUnwrap(controller.startPrimaryCanvasResolution(
+                for: focus, fingerprint: workspace,
+                store: .live(container: container, initialZoom: configured)
+            ))
+            await waitForPrimaryCanvasPipelineToSettle(controller)
+            let matches = try ModelContext(container).fetch(WorkspaceCanvasLookup.descriptor(for: workspace))
+            XCTAssertEqual(matches.count, 1)
+            XCTAssertEqual(matches.first?.zoom, expected)
+            XCTAssertEqual(matches.first?.id, controller.boundCanvas?.canvasID)
+        }
+    }
+
     func testProvisioningUsesIsolatedAutosaveDisabledContextWithoutSavingOrRollingBackSceneChanges() async throws {
         let schema = Schema([CanvasModel.self])
         let configuration = ModelConfiguration(
@@ -1451,6 +1473,26 @@ final class WorkspacePrimaryCanvasIntegrationTests: XCTestCase {
         XCTAssertNil(controller.primaryCanvasResolutionSlot)
         await allowResolutionTasksToSettle()
         XCTAssertEqual(store.initialLookupCount, 1)
+    }
+
+    func testRecoverableLookupErrorAllowsOneExplicitRetryWithoutReplacingOtherCanvases() async throws {
+        let controller = WorkspaceWindowScopeController()
+        let focus = controller.focus(workspaceID: "workspace-A")
+        let first = ScriptedPrimaryCanvasStore(initial: [], throwingPhases: [.initialLookup])
+        _ = try XCTUnwrap(controller.startPrimaryCanvasResolution(
+            for: focus, fingerprint: "A", store: first.store
+        ))
+        await waitForPrimaryCanvasPipelineToSettle(controller)
+        XCTAssertNotNil(controller.primaryCanvasRecoverableError)
+        XCTAssertEqual(first.initialLookupCount, 1)
+        let recovered = ScriptedPrimaryCanvasStore(initial: [.unique(canvasID: "canvas-A")])
+        _ = try XCTUnwrap(controller.retryPrimaryCanvasResolution(fingerprint: "A", store: recovered.store))
+        XCTAssertNil(controller.retryPrimaryCanvasResolution(fingerprint: "A", store: recovered.store))
+        await waitForPrimaryCanvasPipelineToSettle(controller)
+        XCTAssertEqual(recovered.initialLookupCount, 1)
+        XCTAssertEqual(controller.boundCanvas?.canvasID, "canvas-A")
+        XCTAssertNil(controller.primaryCanvasRecoverableError)
+        XCTAssertNil(controller.retryPrimaryCanvasResolution(fingerprint: "A", store: recovered.store))
     }
 
     private func expectedFingerprintPayload(canvasIDs: [String]) -> Data {

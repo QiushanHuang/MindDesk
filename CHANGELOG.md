@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-26 · v3.5.0 · Resume work from Overview
+
+- Jump from Overview to a task in its group, a missing resource or a recent snippet. Add workspace shortcuts and preserve recency during manual sorting.
+- Reuse Quick Open results during typing. Keep input method selection, task due days and group deletion undo consistent.
+- Reduce repeated layout work during canvas panning. Pause link motion in inactive windows. Prompt before discarding a note.
+- Review both command submission and Terminal prefill. Check the working folder before running multiline input.
+- Preserve organizer drafts on retry, recheck linked content, and stop idle process polling. Compare Workweft layouts and navigate to an exact paired card without saving an incidental viewport change.
+- Rebuild the English and Chinese README with local badges, two localized GIFs, reduced-motion stills and native previews. Refresh the guide and installation steps.
+
+### 中文
+
+- 概览可直达组内任务、失效资源和最近片段。新增工作区页面快捷键，手动排序保留最近使用记录。
+- 快速打开复用连续输入的结果，兼容输入法选词。修正截止日计算和删除分组后的撤销逻辑。
+- 减少画布平移时的重复布局，窗口失焦或被遮挡时暂停连线动画。放弃非空笔记前增加确认。
+- 命令执行和终端预填均可检查准确输入，多行命令执行前确认工作目录有效。
+- 整理助手重试保留草稿、复查关联内容、取消空闲轮询。Workweft 可对照导入前后布局，精确定位配对卡片并保留原视角。
+- 重构先英文后中文的 README，加入本地徽标、双语循环横幅、静态图和原生界面截图，同步更新手册与安装说明。
+
+[Release notes / 更新说明](docs/releases/v3.5.0.md) · [Performance measurements / 性能实测](docs/workspace-polish-2026-12-26.md)
+
 ## 2026-10-28 - v3.4.0: a clearer workspace and Workweft bridge
 
 - Simplify Home, workspace navigation, resources, snippets, tasks, quick notes, settings and canvas controls while keeping accessible names and impact confirmations.

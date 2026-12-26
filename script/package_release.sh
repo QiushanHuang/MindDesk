@@ -249,6 +249,8 @@ cat >"$APP_CONTENTS/Info.plist" <<PLIST
 <key>CFBundleDisplayName</key><string>$APP_DISPLAY_NAME</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>MindDesk paired canvas</string><key>CFBundleURLSchemes</key><array><string>minddesk</string></array></dict></array>
+<key>MindDeskExactNavigationVersion</key><integer>1</integer>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
 <key>LSMinimumSystemVersion</key><string>$MIN_SYSTEM_VERSION</string>

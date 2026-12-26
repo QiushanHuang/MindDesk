@@ -6,6 +6,40 @@ import MindDeskCore
 
 @MainActor
 final class CanvasRenderingRegressionTests: XCTestCase {
+    func testCustomCardFillKeepsTextVisibleInBothAppearances() async throws {
+        for (scheme, fill) in [(ColorScheme.light, "#101010"), (.dark, "#FAFAFA")] {
+            let node = CanvasNodeModel(canvasId: "test", title: "Visible title", body: "Readable text on this card",
+                nodeType: .note, x: 0, y: 0, width: 280, height: 180, accentColorRaw: fill)
+            let card = CanvasNodeCard(node: node, resource: nil, snippet: nil, workspace: nil, webURL: nil,
+                isSelected: false, isConnectionSource: false, rendersDetails: true,
+                onEditingChange: { _ in }, onOpen: {}, onInfo: { _ in }, onCopy: {}, onStartLink: {},
+                onConnect: {}, onToggleNote: {}, onDelete: {}, onTitleChange: { _ in }, onNoteChange: { _ in })
+            let host = NSHostingView(rootView: card.frame(width: 280, height: 180)
+                .environment(\.colorScheme, scheme).preferredColorScheme(scheme))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 180),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.close() }
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            // Exclude header actions and the card border. Require a meaningful
+            // number of foreground pixels, not just the divider.
+            var contrastPixels = 0
+            for y in bitmap.pixelsHigh / 3..<bitmap.pixelsHigh * 2 / 3 {
+                for x in bitmap.pixelsWide / 15..<bitmap.pixelsWide * 4 / 5 {
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    if scheme == .light ? c.greenComponent > 0.72 : c.greenComponent < 0.28 {
+                        contrastPixels += 1
+                    }
+                }
+            }
+            XCTAssertGreaterThan(contrastPixels, 35, "Illegible card text for \(fill) under \(scheme)")
+        }
+    }
+
     func testFlowAnimationDoesNotStopWhenCrossingBaselineZoom() {
         for zoom in [0.12, 0.175, 0.349, 0.35, 0.7, 2.4] {
             let plan = CanvasEdgeAnimationPolicy.effectiveTimelinePlan(

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="98" height="28" viewBox="0 0 98 28" role="img">
+  <title>返回顶部</title>
+  <rect width="98" height="28" rx="7" fill="#bdf1e5"/>
+  <path transform="translate(11 6)" d="M8 14V2M3 7l5-5 5 5" fill="none" stroke="#0b514c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="60.5" y="19" text-anchor="middle" fill="#0b514c" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,PingFang SC,Microsoft YaHei,sans-serif" font-size="13" font-weight="600">返回顶部</text>
+</svg>

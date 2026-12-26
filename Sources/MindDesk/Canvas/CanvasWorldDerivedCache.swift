@@ -30,33 +30,66 @@ final class CanvasEdgeGeometryCache {
         let targetArrow: String
     }
 
-    private struct Entry {
-        let key: Key
-        let segment: CanvasEdgeSegment
-        var lastAccess: UInt64
+    private final class Entry {
+        let id: String
+        var key: Key
+        var segment: CanvasEdgeSegment
+        weak var older: Entry?
+        var newer: Entry?
+
+        init(id: String, key: Key, segment: CanvasEdgeSegment) {
+            self.id = id
+            self.key = key
+            self.segment = segment
+        }
     }
 
     private var entries: [String: Entry] = [:]
-    private var accessSequence: UInt64 = 0
+    private var oldest: Entry?
+    private var newest: Entry?
     private(set) var buildCount = 0
 
     func segment(id: String, key: Key, build: () -> CanvasEdgeSegment) -> CanvasEdgeSegment {
-        accessSequence += 1
-        if var entry = entries[id], entry.key == key {
-            entry.lastAccess = accessSequence
-            entries[id] = entry
+        if let entry = entries[id] {
+            if entry !== newest {
+                unlink(entry)
+                append(entry)
+            }
+            if entry.key != key {
+                entry.key = key
+                entry.segment = build()
+                buildCount += 1
+            }
             return entry.segment
         }
-        let segment = build()
-        // Keep hits cheap and preserve the working set when a new edge enters view.
-        // The bounded scan runs only when admitting a new ID to a full cache.
-        if entries.count >= 512, entries[id] == nil,
-           let oldestID = entries.min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key {
-            entries.removeValue(forKey: oldestID)
+        // Panning across a dense board can admit many edges at once. The list
+        // keeps each eviction constant-time without scanning all 512 entries.
+        if entries.count >= 512, let oldest {
+            unlink(oldest)
+            entries.removeValue(forKey: oldest.id)
         }
-        entries[id] = Entry(key: key, segment: segment, lastAccess: accessSequence)
+        let entry = Entry(id: id, key: key, segment: build())
+        entries[id] = entry
+        append(entry)
         buildCount += 1
-        return segment
+        return entry.segment
+    }
+
+    private func unlink(_ entry: Entry) {
+        let older = entry.older
+        older?.newer = entry.newer
+        entry.newer?.older = older
+        if oldest === entry { oldest = entry.newer }
+        if newest === entry { newest = older }
+        entry.older = nil
+        entry.newer = nil
+    }
+
+    private func append(_ entry: Entry) {
+        entry.older = newest
+        newest?.newer = entry
+        newest = entry
+        if oldest == nil { oldest = entry }
     }
 }
 
@@ -69,8 +102,11 @@ struct CanvasRenderSnapshot {
     let edgeById: [String: CanvasEdgeModel]
     let frameNodes: [CanvasNodeModel]
     let cardNodes: [CanvasNodeModel]
+    /// Precomputed in paint order. Pan and zoom only need value types for culling.
+    let committedRects: [CanvasFrameRect]
 
-    init(nodes: [CanvasNodeModel], resources: [ResourcePinModel], snippets: [SnippetModel], edges: [CanvasEdgeModel]) {
+    init(nodes: [CanvasNodeModel], resources: [ResourcePinModel], snippets: [SnippetModel],
+         edges: [CanvasEdgeModel], isPaired: Bool = false) {
         let uniqueNodes = Self.uniqueByID(nodes, id: \.id)
         let nodeLookup = Dictionary(uniqueNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         workflowNodes = uniqueNodes
@@ -85,6 +121,7 @@ struct CanvasRenderSnapshot {
         edgeById = Dictionary(validEdges.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         frameNodes = uniqueNodes.filter { $0.nodeType == .groupFrame }.sorted { $0.updatedAt < $1.updatedAt }
         cardNodes = uniqueNodes.filter { $0.nodeType != .groupFrame }.sorted { $0.zIndex < $1.zIndex }
+        committedRects = (frameNodes + cardNodes).map { CanvasNodeMetrics.committedRect(for: $0, isPaired: isPaired) }
     }
 
     private static func uniqueByID<T>(_ values: [T], id: (T) -> String) -> [T] {
@@ -102,6 +139,25 @@ struct CanvasRenderSnapshot {
         return snippetsById[objectId]
     }
 
+    func visibleNodes(
+        in viewport: CGRect,
+        retaining retainedIDs: Set<String>
+    ) -> (frames: [CanvasNodeModel], cards: [CanvasNodeModel]) {
+        var frames: [CanvasNodeModel] = []
+        var cards: [CanvasNodeModel] = []
+        for (index, rect) in committedRects.enumerated() {
+            guard rect.x.isFinite, rect.y.isFinite else { continue }
+            let bounds = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+            guard viewport.intersects(bounds) || retainedIDs.contains(rect.id) else { continue }
+            if index < frameNodes.count {
+                frames.append(frameNodes[index])
+            } else {
+                cards.append(cardNodes[index - frameNodes.count])
+            }
+        }
+        return (frames, cards)
+    }
+
     func edgeSegments(
         targetClearance: Double,
         routingClearance: Double,
@@ -114,6 +170,10 @@ struct CanvasRenderSnapshot {
         shouldVisitEdge: ((CanvasEdgeModel) -> Bool)? = nil,
         shouldIncludeEdge: ((CanvasEdgeModel, CanvasFrameRect, CanvasFrameRect, CGPoint?) -> Bool)? = nil
     ) -> [CanvasEdgeSegment] {
+        let segmentEdges = candidateEdgeIDs.map { ids in
+            ids.compactMap { edgeById[$0] }
+        } ?? visibleEdges
+        guard !segmentEdges.isEmpty else { return [] }
         var nodeRects: [String: CanvasFrameRect] = [:]
         func cachedRect(for node: CanvasNodeModel) -> CanvasFrameRect {
             if let rect = nodeRects[node.id] {
@@ -124,15 +184,12 @@ struct CanvasRenderSnapshot {
             return rect
         }
 
-        let obstacleRects: [(id: String, rect: CanvasFrameRect)] = usesObstacleRouting
-            ? (routingObstacleNodes ?? cardNodes).compactMap { node -> (id: String, rect: CanvasFrameRect)? in
+        let obstacleRects: [CanvasFrameRect] = usesObstacleRouting
+            ? (routingObstacleNodes ?? cardNodes).compactMap { node -> CanvasFrameRect? in
                 guard node.nodeType != .groupFrame else { return nil }
-                return (id: node.id, rect: cachedRect(for: node))
+                return cachedRect(for: node)
             }
             : []
-        let segmentEdges = candidateEdgeIDs.map { ids in
-            ids.compactMap { edgeById[$0] }
-        } ?? visibleEdges
         return segmentEdges.compactMap { edge -> CanvasEdgeSegment? in
             if let shouldVisitEdge, !shouldVisitEdge(edge) {
                 return nil
@@ -147,12 +204,9 @@ struct CanvasRenderSnapshot {
             if let shouldIncludeEdge, !shouldIncludeEdge(edge, sourceRect, targetRect, control) {
                 return nil
             }
-            let edgeObstacleRects = obstacleRects.compactMap { obstacle -> CanvasFrameRect? in
-                obstacle.id == source.id || obstacle.id == target.id ? nil : obstacle.rect
-            }
             let key = CanvasEdgeGeometryCache.Key(
                 source: sourceRect, target: targetRect, control: control,
-                obstacles: edgeObstacleRects, targetClearance: targetClearance,
+                obstacles: obstacleRects, targetClearance: targetClearance,
                 routingClearance: routingClearance, usesObstacleRouting: usesObstacleRouting,
                 style: edge.style, sourceArrow: edge.sourceArrowRaw, targetArrow: edge.targetArrowRaw
             )
@@ -164,6 +218,11 @@ struct CanvasRenderSnapshot {
                 )
                 let routePoints: [CanvasEdgePoint]
                 if usesObstacleRouting {
+                    // Share the same obstacle buffer across all keys. Excluding
+                    // endpoints is only necessary when actually planning a route.
+                    let edgeObstacleRects = obstacleRects.filter {
+                        $0.id != sourceRect.id && $0.id != targetRect.id
+                    }
                     if let controlPoint {
                         routePoints = CanvasEdgeRoutePlanner.routePoints(
                             start: anchors.start,
@@ -207,6 +266,8 @@ struct CanvasRenderSnapshot {
 
 struct CanvasWorldDerivedState {
     let generation: Int
+    let nodeIDs: [String]
+    let edgeIDs: [String]
     let snapshot: CanvasRenderSnapshot
     let edgeIndex: CanvasEdgeViewportIndex
     let edgeIndexDiagnostics: CanvasEdgeViewportIndexCacheDiagnostics
@@ -215,6 +276,7 @@ struct CanvasWorldDerivedState {
 @MainActor
 final class CanvasWorldDerivedCache {
     private struct Token: Equatable {
+        let isPaired: Bool
         let nodes: [NodeToken]
         let resources: [ModelReferenceToken]
         let snippets: [ModelReferenceToken]
@@ -261,9 +323,11 @@ final class CanvasWorldDerivedCache {
         nodes: [CanvasNodeModel],
         resources: [ResourcePinModel],
         snippets: [SnippetModel],
-        edges: [CanvasEdgeModel]
+        edges: [CanvasEdgeModel],
+        isPaired: Bool = false
     ) -> CanvasWorldDerivedState {
         let nextToken = Token(
+            isPaired: isPaired,
             nodes: nodes.map(Self.nodeToken(for:)),
             resources: resources.map { ModelReferenceToken(identity: ObjectIdentifier($0), id: $0.id) },
             snippets: snippets.map { ModelReferenceToken(identity: ObjectIdentifier($0), id: $0.id) },
@@ -277,15 +341,17 @@ final class CanvasWorldDerivedCache {
             nodes: nodes,
             resources: resources,
             snippets: snippets,
-            edges: edges
+            edges: edges, isPaired: isPaired
         )
         let edgeIndex = edgeIndexCache.index(
-            nodes: snapshot.workflowNodes.map(Self.edgeIndexRect(for:)),
+            nodes: snapshot.committedRects,
             edges: snapshot.visibleEdges.map(Self.edgeIndexRecord(for:))
         )
         generation += 1
         let nextState = CanvasWorldDerivedState(
             generation: generation,
+            nodeIDs: nextToken.nodes.map(\.id),
+            edgeIDs: nextToken.edges.map(\.id),
             snapshot: snapshot,
             edgeIndex: edgeIndex,
             edgeIndexDiagnostics: edgeIndexCache.diagnostics
@@ -327,17 +393,6 @@ final class CanvasWorldDerivedCache {
         )
     }
 
-    private static func edgeIndexRect(for node: CanvasNodeModel) -> CanvasFrameRect {
-        let size = committedSize(for: node)
-        return CanvasFrameRect(
-            id: node.id,
-            x: node.x,
-            y: node.y,
-            width: size.width,
-            height: size.height
-        )
-    }
-
     private static func edgeIndexRecord(for edge: CanvasEdgeModel) -> CanvasEdgeViewportRecord {
         let controlPoint: CanvasEdgePoint? = if let x = edge.controlPointX, let y = edge.controlPointY {
             CanvasEdgePoint(x: x, y: y)
@@ -352,8 +407,17 @@ final class CanvasWorldDerivedCache {
         )
     }
 
-    private static func committedSize(for node: CanvasNodeModel) -> CanvasNodeSize {
-        switch node.nodeType {
+}
+
+extension CanvasNodeMetrics {
+    static func committedRect(for node: CanvasNodeModel, isPaired: Bool = false) -> CanvasFrameRect {
+        let size = committedSize(for: node, isPaired: isPaired)
+        return CanvasFrameRect(id: node.id, x: node.x, y: node.y, width: size.width, height: size.height)
+    }
+
+    static func committedSize(for node: CanvasNodeModel, isPaired: Bool = false) -> CanvasNodeSize {
+        if isPaired { return CanvasEditingBounds(paired: true).size(width: node.width, height: node.height) }
+        return switch node.nodeType {
         case .groupFrame:
             CanvasNodeSizePolicy.size(
                 kind: node.nodeType.rawValue,

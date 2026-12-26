@@ -826,7 +826,7 @@ final class AppBehaviorTests: XCTestCase {
         )
 
         let scrollMonitor = try section(
-            from: "private final class ScrollWheelMonitorView:",
+            from: "final class ScrollWheelMonitorView:",
             to: "func removeMonitor()"
         )
         XCTAssertTrue(scrollMonitor.contains("scrollSequencePassThroughCache"))
@@ -940,8 +940,9 @@ final class AppBehaviorTests: XCTestCase {
             toolbarBody.contains(".keyboardShortcut(\"k\", modifiers: .command)"),
             "Command+K should be registered through the focused Workbench menu command only."
         )
-        XCTAssertTrue(contentViewSource.contains("quickOpenRecordsSnapshot = quickOpenRecords"))
-        XCTAssertTrue(contentViewSource.contains("QuickOpenPanel(\n                records: quickOpenRecordsSnapshot,"))
+        XCTAssertTrue(contentViewSource.contains("QuickOpenPresentation(records: quickOpenRecords)"))
+        XCTAssertTrue(contentViewSource.contains(".sheet(item: $quickOpenPresentation)"))
+        XCTAssertTrue(contentViewSource.contains("records: presentation.records,"))
         XCTAssertTrue(contentViewSource.contains("@State private var query = \"\""))
     }
 
@@ -1070,7 +1071,16 @@ final class AppBehaviorTests: XCTestCase {
             records[1]
         )
         XCTAssertNil(QuickOpenSelectedRecordPolicy.selectedRecord(in: [], selectedIndex: 0))
-        XCTAssertTrue(QuickOpenSnapshotLifecyclePolicy.recordsAfterDismiss().isEmpty)
+        var presentation: QuickOpenPresentation? = QuickOpenPresentation(records: records)
+        weak var previous: QuickOpenPresentation?
+        previous = presentation
+        XCTAssertEqual(presentation?.records, records)
+        let previousID = presentation?.id
+        presentation = nil
+        XCTAssertNil(previous)
+        let next = QuickOpenPresentation(records: [records[1]])
+        XCTAssertNotEqual(previousID, next.id)
+        XCTAssertEqual(next.records, [records[1]])
 
         let repositoryRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -1083,7 +1093,8 @@ final class AppBehaviorTests: XCTestCase {
 
         XCTAssertTrue(contentViewSource.contains("QuickOpenKeyCommandPolicy.action(forKeyCode: event.keyCode)"))
         XCTAssertTrue(contentViewSource.contains("QuickOpenSelectedRecordPolicy.selectedRecord(in: results, selectedIndex: selectedIndex)"))
-        XCTAssertTrue(contentViewSource.contains("quickOpenRecordsSnapshot = QuickOpenSnapshotLifecyclePolicy.recordsAfterDismiss()"))
+        XCTAssertFalse(contentViewSource.contains("isQuickOpenPresented"))
+        XCTAssertFalse(contentViewSource.contains("quickOpenRecordsSnapshot"))
     }
 
     func testQuickOpenDirectOpenActionRoutesWorkspaceResourceAndSnippetByObjectType() throws {
@@ -2422,6 +2433,7 @@ final class AppBehaviorTests: XCTestCase {
             targetType: .file,
             displayPath: "/tmp/a.md",
             lastResolvedPath: "/tmp/a.md",
+            securityScopedBookmarkData: Data([1]),
             scope: .workspace,
             updatedAt: now
         )
@@ -3548,8 +3560,9 @@ final class AppBehaviorTests: XCTestCase {
         )
 
         XCTAssertTrue(script.contains("do script \"\""))
-        XCTAssertTrue(script.contains("keystroke \"cd -- '/tmp/My Folder' && swift test ; swift build\""))
-        XCTAssertFalse(script.contains("do script \"cd -- '/tmp/My Folder' && swift test"))
+        let expected = ShellQuoter.terminalPrefillCommand(command: "swift test\nswift build", workingDirectory: "/tmp/My Folder")
+        XCTAssertTrue(script.contains("keystroke \(ShellQuoter.appleScriptString(expected))"))
+        XCTAssertFalse(script.contains("do script \(ShellQuoter.appleScriptString(expected))"))
     }
 
     func testCommandSnippetOpenTerminalRoutesThroughPrefillService() throws {
@@ -3609,13 +3622,13 @@ final class AppBehaviorTests: XCTestCase {
             contentsOf: repositoryRoot.appendingPathComponent("Sources/MindDesk/Views/ResourceSnippetViews.swift"),
             encoding: .utf8
         )
-        let contentViewSource = try String(
-            contentsOf: repositoryRoot.appendingPathComponent("Sources/MindDesk/Views/ContentView.swift"),
+        let homeViewSource = try String(
+            contentsOf: repositoryRoot.appendingPathComponent("Sources/MindDesk/Views/HomeView.swift"),
             encoding: .utf8
         )
 
-        XCTAssertTrue(contentViewSource.contains("DashboardSection(title: \"Recent Snippets\")"))
-        XCTAssertTrue(contentViewSource.contains("compact: true"))
+        XCTAssertTrue(homeViewSource.contains("DashboardSection(title: \"Recent Snippets\","))
+        XCTAssertTrue(homeViewSource.contains("compact: true"))
         XCTAssertTrue(resourceViewsSource.contains("SnippetActionCardReadabilityPolicy.titleLineLimit(compact: compact)"))
         XCTAssertTrue(resourceViewsSource.contains("SnippetActionCardReadabilityPolicy.expandedBodyLineLimit(compact: compact)"))
         XCTAssertTrue(resourceViewsSource.contains("SnippetActionCardReadabilityPolicy.minimumHeight(compact: compact, isExpanded: isExpanded)"))

@@ -30,6 +30,9 @@ struct MindDeskMenuCommands: Commands {
     }
 
     @FocusedValue(\.mindDeskCommands) private var commands
+    @FocusedBinding(\.workspaceTab) private var workspaceTab
+
+    private var unavailable: Bool { commands?.sheetIsOpen != false }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -37,7 +40,7 @@ struct MindDeskMenuCommands: Commands {
                 commands?.newWorkspace()
             }
             .keyboardShortcut("n", modifiers: .command)
-            .disabled(commands == nil)
+            .disabled(unavailable)
         }
 
         CommandMenu(WorkbenchMenuDescriptor.menuTitle) {
@@ -45,15 +48,21 @@ struct MindDeskMenuCommands: Commands {
                 commands?.quickOpen()
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(commands == nil)
+            .disabled(unavailable)
 
+            Divider()
+            ForEach(WorkspaceDetailTab.allCases) { tab in
+                Button(tab.title) { workspaceTab = tab }
+                    .keyboardShortcut(KeyEquivalent(tab.shortcut), modifiers: [.command, .option])
+                    .disabled(workspaceTab == nil || unavailable)
+            }
             Divider()
 
             Button(WorkbenchMenuDescriptor.exportManifestTitle) {
                 commands?.exportManifest()
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])
-            .disabled(commands == nil)
+            .disabled(unavailable || commands?.transferInProgress == true)
 
             Divider()
 
@@ -61,14 +70,14 @@ struct MindDeskMenuCommands: Commands {
                 commands?.importManifest()
             }
             .keyboardShortcut("i", modifiers: [.command, .shift])
-            .disabled(commands == nil)
+            .disabled(unavailable || commands?.transferInProgress == true)
 
             Divider()
 
             Button(WorkbenchMenuDescriptor.workweftBridgeTitle) {
                 commands?.workweftBridge?()
             }
-            .disabled(commands?.workweftBridge == nil)
+            .disabled(unavailable || commands?.transferInProgress == true || commands?.workweftBridge == nil)
         }
     }
 }
@@ -134,6 +143,7 @@ struct MindDeskApp: App {
             switch modelContainerResult {
             case .success(let modelContainer):
                 ContentView()
+                    .modifier(TaskDateEnvironment())
                     .frame(minWidth: 1120, minHeight: 720)
                     .modelContainer(modelContainer)
                     .preferredColorScheme(preferredColorScheme)

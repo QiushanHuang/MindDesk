@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="140" height="36" viewBox="0 0 140 36" role="img">
+  <title>Release notes</title>
+  <rect width="140" height="36" rx="7" fill="#163652"/>
+  <path transform="translate(11 10)" d="M3 1.5h10v13H3zM6 5h4M6 8h4M6 11h2" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="81.5" y="23" text-anchor="middle" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,PingFang SC,Microsoft YaHei,sans-serif" font-size="14" font-weight="600">Release notes</text>
+</svg>

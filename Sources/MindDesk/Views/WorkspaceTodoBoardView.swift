@@ -2,118 +2,11 @@ import MindDeskCore
 import SwiftData
 import SwiftUI
 
-private struct MainActorUndoContext: @unchecked Sendable {
+@MainActor
+private struct TodoUndoTarget {
     let context: ModelContext
-}
-
-private let defaultTodoGroupTitle = "Default"
-
-private struct TodoDeletionSnapshot {
-    let id: String
-    let workspaceId: String
-    let groupId: String?
-    let title: String
-    let details: String
-    let isCompleted: Bool
-    let isPinned: Bool
-    let sortIndex: Int
-    let createdAt: Date
-    let updatedAt: Date
-    let completedAt: Date?
-    let dueAt: Date?
-    let linkedResourceId: String?
-
-    init(_ todo: WorkspaceTodoModel) {
-        id = todo.id
-        workspaceId = todo.workspaceId
-        groupId = todo.groupId
-        title = todo.title
-        details = todo.details
-        isCompleted = todo.isCompleted
-        isPinned = todo.isPinned
-        sortIndex = todo.sortIndex
-        createdAt = todo.createdAt
-        updatedAt = todo.updatedAt
-        completedAt = todo.completedAt
-        dueAt = todo.dueAt
-        linkedResourceId = todo.linkedResourceId
-    }
-
-    func makeModel() -> WorkspaceTodoModel {
-        WorkspaceTodoModel(
-            id: id,
-            workspaceId: workspaceId,
-            groupId: groupId,
-            title: title,
-            details: details,
-            isCompleted: isCompleted,
-            isPinned: isPinned,
-            sortIndex: sortIndex,
-            createdAt: createdAt,
-            updatedAt: updatedAt,
-            completedAt: completedAt,
-            dueAt: dueAt,
-            linkedResourceId: linkedResourceId
-        )
-    }
-}
-
-private struct TodoGroupDeletionSnapshot {
-    let id: String
-    let workspaceId: String
-    let title: String
-    let isPinned: Bool
-    let sortIndex: Int
-    let createdAt: Date
-    let updatedAt: Date
-
-    init(_ group: WorkspaceTodoGroupModel) {
-        id = group.id
-        workspaceId = group.workspaceId
-        title = group.title
-        isPinned = group.isPinned
-        sortIndex = group.sortIndex
-        createdAt = group.createdAt
-        updatedAt = group.updatedAt
-    }
-
-    func makeModel() -> WorkspaceTodoGroupModel {
-        WorkspaceTodoGroupModel(
-            id: id,
-            workspaceId: workspaceId,
-            title: title,
-            isPinned: isPinned,
-            sortIndex: sortIndex,
-            createdAt: createdAt,
-            updatedAt: updatedAt
-        )
-    }
-}
-
-private struct TodoGroupMembershipSnapshot {
-    let todoId: String
-    let groupId: String?
-    let updatedAt: Date
-
-    init(_ todo: WorkspaceTodoModel) {
-        todoId = todo.id
-        groupId = todo.groupId
-        updatedAt = todo.updatedAt
-    }
-
-    func undoRecord() -> TodoGroupMembershipUndoRecord {
-        TodoGroupMembershipUndoRecord(todoId: todoId, groupId: groupId)
-    }
-}
-
-private func fetchTodoForUndo(id: String, in context: ModelContext) -> WorkspaceTodoModel? {
-    let todoId = id
-    let descriptor = FetchDescriptor<WorkspaceTodoModel>(
-        predicate: #Predicate { todo in
-            todo.id == todoId
-        }
-    )
-    return try? context.fetch(descriptor).first
+    let status: (String) -> Void
+    let selectedGroup: Binding<String?>
 }
 
 enum WorkspaceTodoBoardPresentation {
@@ -148,9 +41,9 @@ private enum TodoEditorSaveError: LocalizedError {
 }
 
 struct WorkspaceTodoBoardView: View {
+    @Environment(\.taskDueDays) private var taskDays
     @Environment(\.modelContext) private var modelContext
     @Environment(\.undoManager) private var undoManager
-    @AppStorage(AppPreferenceKeys.workspaceCanvasTodoColumnRatio) private var columnRatio = AppPreferenceDefaults.workspaceCanvasTodoColumnRatio
 
     let workspaceId: String
     let resources: [ResourcePinModel]
@@ -162,46 +55,21 @@ struct WorkspaceTodoBoardView: View {
     var expandedHeight: CGFloat = 300
     var collapsedHeight: CGFloat = 42
     var presentation: WorkspaceTodoBoardPresentation = .canvasPanel
+    var initialTaskID: String? = nil
+    var onInitialTaskHandled: (String) -> Void = { _ in }
 
     @State private var selectedGroupId: String?
     @State private var defaultGroupId: String?
+    @State private var isAddingGroup = false
     @State private var editingGroupId: String?
     @State private var editingGroupTitle = ""
     @State private var editingTodo: TodoEditorSelection?
-    @State private var splitDragState = TodoBoardSplitDragState()
-    @State private var transientColumnRatio: Double?
+    @State private var highlightedTaskID: String?
+    @State private var handledTaskID: String?
     @FocusState private var focusedGroupRenameId: String?
 
-    private var completedTodos: [WorkspaceTodoModel] {
-        todos
-            .filter(\.isCompleted)
-            .sorted {
-                let lhs = $0.completedAt ?? $0.updatedAt
-                let rhs = $1.completedAt ?? $1.updatedAt
-                if lhs != rhs { return lhs > rhs }
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-    }
-
-    private var orderedGroups: [WorkspaceTodoGroupModel] {
-        let records = groups.map {
-            TodoBoardOrderRecord(id: $0.id, title: $0.title, isPinned: $0.isPinned, sortIndex: $0.sortIndex)
-        }
-        let orderedIDs = TodoBoardOrdering.ordered(records).map(\.id)
-        let byID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-        return orderedIDs.compactMap { byID[$0] }
-    }
-
-    private var selectedGroup: WorkspaceTodoGroupModel? {
-        if let selectedGroupId, let group = groups.first(where: { $0.id == selectedGroupId }) {
-            return group
-        }
-        return orderedGroups.first
-    }
-
-    private var selectedOpenTodos: [WorkspaceTodoModel] {
-        guard let group = selectedGroup else { return [] }
-        return orderedTodos(todos.filter { !$0.isCompleted && groupId(for: $0) == group.id })
+    private var taskGroups: TodoBoardGroups {
+        TodoBoardGroups(groups, selectedID: selectedGroupId, defaultID: defaultGroupId)
     }
 
     private var isEffectivelyOpen: Bool {
@@ -209,12 +77,13 @@ struct WorkspaceTodoBoardView: View {
     }
 
     var body: some View {
+        let board = isEffectivelyOpen ? TodoBoardProjection(
+            groups: groups, todos: todos, resources: resources, selectedID: selectedGroupId, defaultID: defaultGroupId,
+            showsDone: isDoneColumnOpen, targetTaskID: handledTaskID == initialTaskID ? nil : initialTaskID
+        ) : nil
         VStack(spacing: 8) {
-            header
-
-            if isEffectivelyOpen {
-                boardBody
-            }
+            header(completedCount: board?.completedCount ?? todos.count(where: \.isCompleted))
+            if let board { columns(board) }
         }
         .padding(isEffectivelyOpen ? 10 : 8)
         .frame(maxWidth: .infinity)
@@ -225,310 +94,327 @@ struct WorkspaceTodoBoardView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: presentation.usesPanelChrome ? 10 : 0))
-        .onAppear {
-            if defaultGroupId == nil {
-                defaultGroupId = initialDefaultGroupId()
-            }
-            if selectedGroupId == nil {
-                selectedGroupId = orderedGroups.first?.id
-            }
+        .onChange(of: workspaceId) { _, _ in
+            selectedGroupId = nil
+            defaultGroupId = nil
+            highlightedTaskID = nil
+            handledTaskID = nil
+            editingTodo = nil
+            isAddingGroup = false
         }
-        .onChange(of: groups.map(\.id)) { _, _ in
-            let resolvedDefaultGroupId = defaultGroup?.id
-            if defaultGroupId != resolvedDefaultGroupId {
-                defaultGroupId = resolvedDefaultGroupId
-            }
-            if let selectedGroupId, !groups.contains(where: { $0.id == selectedGroupId }) {
-                self.selectedGroupId = orderedGroups.first?.id
-            }
+        .onChange(of: initialTaskID) { _, id in
+            if id == nil { handledTaskID = nil }
         }
         .onChange(of: focusedGroupRenameId) { oldValue, newValue in
             guard let oldValue, oldValue != newValue else { return }
             commitEditingGroupIfNeeded(id: oldValue)
         }
-        .onDisappear {
-            commitEditingGroupIfNeeded()
-            resetSplitDrag()
+        .onDisappear { commitEditingGroupIfNeeded() }
+        .sheet(isPresented: $isAddingGroup) {
+            NewTaskGroupSheet(create: addGroup)
         }
-        .onChange(of: isDoneColumnOpen) { _, _ in resetSplitDrag() }
-        .onChange(of: isOpen) { _, _ in resetSplitDrag() }
         .sheet(item: $editingTodo) { selection in
-            let todo = selection.todo
-            WorkspaceTodoDetailView(todo: todo, resources: resources, isNew: selection.isNew, onSave: {
-                if selection.isNew {
-                    guard let group = selectedGroup ?? ensureDefaultGroup(trigger: .addTask) else {
-                        throw TodoEditorSaveError.groupUnavailable
-                    }
-                    let savedTodo = WorkspaceTodoModel(
-                        id: todo.id, workspaceId: todo.workspaceId, groupId: group.id,
-                        title: todo.title, details: todo.details, isCompleted: todo.isCompleted,
-                        isPinned: todo.isPinned, sortIndex: nextTodoSortIndex(groupId: group.id, isCompleted: false),
-                        createdAt: todo.createdAt, updatedAt: todo.updatedAt, completedAt: todo.completedAt,
-                        dueAt: todo.dueAt, linkedResourceId: todo.linkedResourceId
-                    )
-                    modelContext.insert(savedTodo)
-                }
-                do {
-                    try modelContext.save()
-                    onStatus(selection.isNew ? "Added task" : "Updated task")
-                } catch {
-                    modelContext.rollback()
-                    onStatus(error.localizedDescription)
-                    throw error
-                }
-            })
-        }
-    }
-
-    private var header: some View {
-        Group {
-            if !isEffectivelyOpen {
-                HStack(spacing: 10) {
-                    headerSummary
-                    Spacer(minLength: 12)
-                    Button { isOpen = true } label: {
-                        Label("Open Tasks", systemImage: "chevron.up")
-                    }
-                }
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        headerSummary
-                        Spacer(minLength: 12)
-                        headerActions
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        headerSummary
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) { headerActions }
-                            HStack(spacing: 8) { headerActions }
-                                .labelStyle(.iconOnly)
-                        }
-                    }
-                }
+            WorkspaceTodoDetailView(todo: selection.todo, resources: resources, isNew: selection.isNew) {
+                try saveEditor(selection)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .buttonStyle(.bordered)
     }
 
-    private var headerSummary: some View {
-        HStack(spacing: 10) {
-            Label("Tasks", systemImage: "checklist")
-                .font(.headline)
-            let completedCount = todos.count(where: \.isCompleted)
-            Text("\(todos.count - completedCount) open · \(completedCount) done")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+    private func columns(_ board: TodoBoardProjection) -> some View {
+        TodoBoardColumns(showsDone: isDoneColumnOpen) {
+            openTaskArea(board)
+        } done: { narrow in
+            taskList(board, completed: true, narrow: narrow)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .onChange(of: board.groups.fallback?.id, initial: true) { _, id in
+            defaultGroupId = id
+        }
+        .onChange(of: board.groups.selected?.id, initial: true) { _, id in
+            selectedGroupId = id
+        }
+        .onChange(of: board.target?.id, initial: true) { _, id in
+            guard let id, handledTaskID != id else { return }
+            handledTaskID = id
+            selectedGroupId = board.groups.selected?.id
+            highlightedTaskID = id
+            if board.target?.isCompleted == true { isDoneColumnOpen = true }
+            onInitialTaskHandled(id)
+        }
+    }
+
+    private func saveEditor(_ selection: TodoEditorSelection) throws {
+        let todo = selection.todo
+        if selection.isNew {
+            let group = todo.groupId.flatMap { id in groups.first { $0.id == id } }
+                ?? ensureDefaultGroup(trigger: .addTask)
+            guard let group else { throw TodoEditorSaveError.groupUnavailable }
+            let savedTodo = WorkspaceTodoModel(
+                id: todo.id, workspaceId: todo.workspaceId, groupId: group.id,
+                title: todo.title, details: todo.details, isCompleted: todo.isCompleted,
+                isPinned: todo.isPinned, sortIndex: nextTodoSortIndex(groupId: group.id, isCompleted: false),
+                createdAt: todo.createdAt, updatedAt: todo.updatedAt, completedAt: todo.completedAt,
+                dueAt: todo.dueAt, linkedResourceId: todo.linkedResourceId
+            )
+            modelContext.insert(savedTodo)
+        }
+        do {
+            try modelContext.save()
+            onStatus(selection.isNew ? "Added task" : "Updated task")
+        } catch {
+            modelContext.rollback()
+            onStatus(error.localizedDescription)
+            throw error
+        }
+    }
+
+    private func header(completedCount: Int) -> some View {
+        HStack(spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    Label("Tasks", systemImage: "checklist").font(.headline)
+                    Text("\(todos.count - completedCount) open · \(completedCount) done")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                .fixedSize()
+                Text("Tasks").font(.headline)
+            }
+            Spacer(minLength: 4)
+            if isEffectivelyOpen {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { headerActions }
+                    HStack(spacing: 8) { headerActions }.labelStyle(.iconOnly)
+                }
+                .layoutPriority(1)
+            } else {
+                Button { isOpen = true } label: { Label("Open Tasks", systemImage: "chevron.up") }
+            }
+        }
+        .buttonStyle(.bordered)
     }
 
     @ViewBuilder
     private var headerActions: some View {
-        Button {
-            addGroup()
-        } label: {
+        Button { isAddingGroup = true } label: {
             Label("New Group", systemImage: "folder.badge.plus")
         }
-        .disabled(!isEffectivelyOpen)
         .help("New group")
 
-        Button {
-            addTodo()
-        } label: {
+        Button(action: addTodo) {
             Label("New Task", systemImage: "plus")
         }
-        .disabled(!isEffectivelyOpen)
-        .help("New task")
+        .buttonStyle(.borderedProminent)
+        .keyboardShortcut("t", modifiers: [.command, .shift])
+        .help("New task (⇧⌘T)")
 
-        Button {
-            isDoneColumnOpen.toggle()
-        } label: {
-            Label(isDoneColumnOpen ? "Hide Done" : "Show Done", systemImage: isDoneColumnOpen ? "sidebar.right" : "sidebar.leading")
+        Button { isDoneColumnOpen.toggle() } label: {
+            Label(isDoneColumnOpen ? "Hide Done" : "Show Done", systemImage: "sidebar.right")
         }
-        .disabled(!isEffectivelyOpen)
         .help(isDoneColumnOpen ? "Hide completed tasks" : "Show completed tasks")
 
         if presentation.showsCollapseControl {
-            Button {
-                isOpen.toggle()
-            } label: {
-                Label(isOpen ? "Close Tasks" : "Open Tasks", systemImage: isOpen ? "chevron.down" : "chevron.up")
+            Button { isOpen = false } label: {
+                Label("Close Tasks", systemImage: "chevron.down")
             }
-            .help(isOpen ? "Close tasks" : "Open tasks")
+            .help("Close tasks")
         }
     }
 
-    private var boardBody: some View {
+    private func openTaskArea(_ board: TodoBoardProjection) -> some View {
         GeometryReader { proxy in
-            if isDoneColumnOpen && proxy.size.width < 760 && proxy.size.height >= 240 {
-                VStack(spacing: 8) {
-                    openTaskArea
-                        .frame(height: max(1, (proxy.size.height - 9) * 0.6))
-                    Divider()
-                    doneColumn
-                }
-            } else if isDoneColumnOpen {
-                let dividerWidth = 10.0
-                let layout = TodoBoardSplitLayout(availableWidth: max(proxy.size.width - dividerWidth, 1))
-                let todoWidth = layout.openWidth(ratio: activeColumnRatio)
-
-                HStack(spacing: 0) {
-                    openTaskArea
-                        .frame(width: todoWidth)
-
-                    splitDivider(layout: layout, displayedOpenWidth: todoWidth)
-                        .frame(width: dividerWidth)
-
-                    doneColumn
-                        .frame(width: layout.availableWidth - todoWidth)
-                }
-            } else {
-                openTaskArea
-            }
-        }
-    }
-
-    private var openTaskArea: some View {
-        GeometryReader { proxy in
+            let useMenu = TodoBoardSplitLayout.usesGroupMenu(openContentWidth: proxy.size.width)
             HStack(spacing: 10) {
-                groupList
-                    .frame(width: min(180, max(100, proxy.size.width * 0.28)))
-                Divider()
-                taskList(
-                    title: selectedGroup?.title ?? defaultTodoGroupTitle,
-                    items: selectedOpenTodos,
-                    emptyText: "No tasks in this group"
-                )
+                if !useMenu && !board.groups.ordered.isEmpty {
+                    groupList(board)
+                        .frame(width: min(202, max(134, proxy.size.width * 0.32)))
+                    Divider()
+                }
+                taskList(board, completed: false, useMenu: useMenu)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
     }
 
-    private var groupList: some View {
+    private func groupList(_ board: TodoBoardProjection) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Groups", systemImage: "folder")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-            }
+            Label("Groups", systemImage: "folder")
+                .font(.subheadline.weight(.semibold))
 
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(orderedGroups) { group in
-                        groupRow(group)
-                    }
-                }
-                .padding(.trailing, 4)
-            }
-        }
-    }
-
-    private func groupRow(_ group: WorkspaceTodoGroupModel) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: group.isPinned ? "pin.fill" : "folder")
-                .foregroundStyle(group.isPinned ? Color.accentColor : Color.secondary)
-                .frame(width: 16)
-
-            if editingGroupId == group.id {
-                TextField("Group name", text: Binding(
-                    get: { editingGroupTitle },
-                    set: { editingGroupTitle = $0 }
-                ))
-                .textFieldStyle(.plain)
-                .focused($focusedGroupRenameId, equals: group.id)
-                .onSubmit {
-                    commitGroupRename(group)
-                }
-                .onDisappear {
-                    commitEditingGroupIfNeeded(id: group.id)
-                }
-            } else {
-                Text(group.title)
-                    .lineLimit(1)
-                    .onTapGesture(count: 2) {
-                        guard !isDefaultGroup(group) else { return }
-                        startEditingGroup(group)
-                    }
-            }
-
-            Spacer()
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background((selectedGroup?.id == group.id ? Color.accentColor.opacity(0.16) : Color.clear))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            selectedGroupId = group.id
-        }
-        .draggable("group:\(group.id)")
-        .dropDestination(for: String.self) { values, _ in
-            guard let value = values.first else { return false }
-            if let movingID = value.removingPrefix("group:") {
-                moveGroup(id: movingID, to: group.id)
-                return true
-            }
-            return false
-        }
-        .contextMenu {
-            Button(group.isPinned ? "Unpin Group" : "Pin Group") {
-                group.isPinned.toggle()
-                group.updatedAt = .now
-                save(status: group.isPinned ? "Pinned group" : "Unpinned group")
-            }
-            Button("Rename Group") {
-                startEditingGroup(group)
-            }
-            .disabled(isDefaultGroup(group))
-            Button(role: .destructive) {
-                deleteGroup(group)
-            } label: {
-                Text("Delete Group")
-            }
-            .disabled(isDefaultGroup(group) && groups.count <= 1)
-        }
-    }
-
-    private func taskList(title: String, items: [WorkspaceTodoModel], emptyText: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            let resourcesById = Dictionary(uniqueKeysWithValues: resources.map { ($0.id, $0) })
-            HStack {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Spacer()
-            }
-
-            if items.isEmpty {
-                Text(emptyText)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(items) { todo in
-                            todoRow(todo, resourcesById: resourcesById)
+                    LazyVStack(spacing: 4) {
+                        ForEach(board.groups.ordered) { group in
+                            groupRow(group, board: board)
+                                .id(group.id)
                         }
                     }
                     .padding(.trailing, 4)
                 }
+                .onChange(of: board.groups.selected?.id, initial: true) { _, id in
+                    if let id { proxy.scrollTo(id) }
+                }
             }
         }
     }
 
-    private var doneColumn: some View {
-        taskList(title: "Done", items: completedTodos, emptyText: "No completed tasks")
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+    private func selectGroup(_ id: String) {
+        selectedGroupId = id
+        highlightedTaskID = nil
     }
 
-    private func todoRow(_ todo: WorkspaceTodoModel, resourcesById: [String: ResourcePinModel]) -> some View {
-        HStack(spacing: 8) {
+    private func groupNameField(_ group: WorkspaceTodoGroupModel) -> some View {
+        TextField("Group name", text: $editingGroupTitle)
+            .textFieldStyle(.roundedBorder)
+            .focused($focusedGroupRenameId, equals: group.id)
+            .onSubmit { commitGroupRename(group) }
+            .onExitCommand {
+                editingGroupId = nil
+                editingGroupTitle = ""
+                focusedGroupRenameId = nil
+            }
+            .onDisappear { commitEditingGroupIfNeeded(id: group.id) }
+    }
+
+    private func groupRow(_ group: WorkspaceTodoGroupModel, board: TodoBoardProjection) -> some View {
+        let selected = board.groups.selected?.id == group.id
+        let count = board.openCounts[group.id, default: 0]
+        return Group {
+            if editingGroupId == group.id {
+                groupNameField(group)
+            } else {
+                Button { selectGroup(group.id) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: group.isPinned ? "pin.fill" : "folder")
+                            .foregroundStyle(group.isPinned || selected ? Color.accentColor : Color.secondary)
+                            .frame(width: 15)
+                        Text(group.title)
+                            .lineLimit(1)
+                            .fontWeight(selected ? .medium : .regular)
+                        Spacer(minLength: 0)
+                        Text("\(count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 6)
+                    .background(selected ? Color.accentColor.opacity(0.14) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(group.title), \(count) open tasks")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(group.title)
+                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    if board.groups.canRename(group) { startEditingGroup(group) }
+                })
+                .draggable("group:\(group.id)")
+                .dropDestination(for: String.self) { values, _ in
+                    guard let value = values.first else { return false }
+                    if let id = value.removingPrefix("todo:") {
+                        return moveTask(id: id, to: .group(group.id))
+                    }
+                    guard let id = value.removingPrefix("group:") else { return false }
+                    return moveGroup(id: id, to: group.id)
+                }
+                .contextMenu { groupActions(group, groups: board.groups) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func groupActions(_ group: WorkspaceTodoGroupModel, groups: TodoBoardGroups) -> some View {
+        Button(group.isPinned ? "Unpin Group" : "Pin Group") {
+            group.isPinned.toggle()
+            group.updatedAt = .now
+            save(status: group.isPinned ? "Pinned group" : "Unpinned group")
+        }
+        Button("Rename Group") { startEditingGroup(group) }
+            .disabled(!groups.canRename(group))
+        Button("Delete Group", role: .destructive) { deleteGroup(group) }
+            .disabled(groups.fallback?.id == group.id)
+    }
+
+    @ViewBuilder
+    private func groupMenu(_ board: TodoBoardProjection, selected: WorkspaceTodoGroupModel) -> some View {
+        if editingGroupId == selected.id {
+            groupNameField(selected)
+        } else {
+            Menu {
+                ForEach(board.groups.ordered) { group in
+                    Button { selectGroup(group.id) } label: {
+                        let count = board.openCounts[group.id, default: 0]
+                        Label("\(group.title) · \(count)", systemImage: group.id == selected.id ? "checkmark" : "folder")
+                    }
+                }
+                Divider()
+                groupActions(selected, groups: board.groups)
+            } label: {
+                Label(selected.title, systemImage: "folder")
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("Task group: \(selected.title)")
+            .help("Choose or edit a group")
+        }
+    }
+
+    private func taskList(_ board: TodoBoardProjection, completed: Bool, useMenu: Bool = false,
+                          narrow: Bool = false) -> some View {
+        let items = completed ? board.done : board.open
+        let title = completed ? "Done" : board.groups.selected?.title ?? "Open"
+        let destination: TodoBoardChange.Destination = completed ? .done : .open(board.groups.selected?.id)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if useMenu, let selected = board.groups.selected {
+                    groupMenu(board, selected: selected)
+                } else {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .help(title)
+                }
+                Spacer(minLength: 2)
+                Text("\(items.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+
+            if items.isEmpty {
+                Text(completed ? "No completed tasks" : "No open tasks")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .dropDestination(for: String.self) { values, _ in
+                        guard let id = values.first?.removingPrefix("todo:") else { return false }
+                        return moveTask(id: id, to: destination)
+                    }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(items) { todo in
+                                todoRow(todo, board: board, narrow: narrow).id(todo.id)
+                            }
+                        }
+                        .padding(.trailing, 4)
+                    }
+                    .onChange(of: highlightedTaskID, initial: true) { _, id in
+                        guard let id, items.contains(where: { $0.id == id }) else { return }
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
+                .id(completed ? nil : board.groups.selected?.id)
+            }
+        }
+    }
+
+    private func todoRow(_ todo: WorkspaceTodoModel, board: TodoBoardProjection, narrow: Bool) -> some View {
+        HStack(alignment: narrow ? .top : .center, spacing: narrow ? 4 : 8) {
             Button {
                 toggle(todo)
             } label: {
@@ -549,7 +435,8 @@ struct WorkspaceTodoBoardView: View {
                             .foregroundStyle(Color.accentColor)
                     }
                     Text(todo.title)
-                        .lineLimit(2)
+                        .font(narrow ? .callout : .body)
+                        .lineLimit(narrow ? 3 : 2)
                         .strikethrough(todo.isCompleted)
                         .layoutPriority(1)
                 }
@@ -562,36 +449,56 @@ struct WorkspaceTodoBoardView: View {
                         .help(todo.details)
                 }
 
-                HStack(spacing: 8) {
-                    if let dueAt = todo.dueAt {
-                        Label(dueAt.formatted(date: .abbreviated, time: .omitted), systemImage: "calendar")
-                    }
-                    if let linkedResourceId = todo.linkedResourceId,
-                       let resource = resourcesById[linkedResourceId] {
-                        Label(resource.displayName, systemImage: resource.targetType == .folder ? "folder" : "doc")
+                if narrow || (todo.isCompleted && board.groups.ordered.count > 1) {
+                    HStack(spacing: 2) {
+                        if board.groups.ordered.count > 1, let group = board.groups.group(for: todo) {
+                            Label(group.title, systemImage: "folder")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .help("Group: \(group.title)")
+                        }
+                        if narrow {
+                            Spacer(minLength: 0)
+                            editTaskButton(todo)
+                        }
                     }
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                if todo.dueAt != nil || todo.linkedResourceId != nil {
+                    HStack(spacing: 8) {
+                        if let dueAt = todo.dueAt {
+                            let overdue = !todo.isCompleted && taskDays.bucket(for: dueAt) == .overdue
+                            let date = dueAt.formatted(date: .abbreviated, time: .omitted)
+                            Label(date, systemImage: overdue ? "exclamationmark.circle" : "calendar")
+                                .foregroundStyle(overdue ? Color.red : Color.secondary)
+                                .accessibilityLabel(overdue ? "Overdue: \(date)" : "Due: \(date)")
+                                .layoutPriority(1)
+                        }
+                        if let id = todo.linkedResourceId, let resource = board.linkedResources[id] {
+                            Label(resource.displayName, systemImage: resource.targetType == .folder ? "folder" : "doc")
+                                .help(resource.displayName)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button {
-                editingTodo = TodoEditorSelection(todo: todo, isNew: false)
-            } label: {
-                Image(systemName: "info.circle")
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Edit details")
-            .accessibilityLabel("Edit details for \(todo.title)")
+            if !narrow { editTaskButton(todo) }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, narrow ? 4 : 8)
         .padding(.vertical, 6)
         .background(.background.opacity(0.55))
+        .background(highlightedTaskID == todo.id ? Color.accentColor.opacity(0.24) : Color.clear)
+        .overlay {
+            if highlightedTaskID == todo.id {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
@@ -599,12 +506,9 @@ struct WorkspaceTodoBoardView: View {
         }
         .draggable("todo:\(todo.id)")
         .dropDestination(for: String.self) { values, _ in
-            guard let value = values.first else { return false }
-            if let movingID = value.removingPrefix("todo:") {
-                moveTodo(id: movingID, to: todo.id)
-                return true
-            }
-            return false
+            guard let id = values.first?.removingPrefix("todo:") else { return false }
+            if todo.isCompleted { return moveTask(id: id, to: .done) }
+            return moveTask(id: id, to: .open(board.groups.selected?.id), near: todo)
         }
         .contextMenu {
             Button("Edit Details") {
@@ -618,6 +522,15 @@ struct WorkspaceTodoBoardView: View {
             Button(todo.isCompleted ? "Move Back To Open" : "Mark Done") {
                 toggle(todo)
             }
+            if board.groups.ordered.count > 1 {
+                Menu("Move to Group") {
+                    ForEach(board.groups.ordered) { group in
+                        Button(group.title) { moveTask(id: todo.id, to: .group(group.id)) }
+                            .disabled(board.groups.effectiveID(todo.groupId) == group.id)
+                    }
+                }
+            }
+            Divider()
             Button(role: .destructive) {
                 delete(todo)
             } label: {
@@ -626,103 +539,66 @@ struct WorkspaceTodoBoardView: View {
         }
     }
 
-    private var activeColumnRatio: Double {
-        TodoBoardColumnSplit.clampedRatio(transientColumnRatio ?? columnRatio)
-    }
-
-    private func splitDivider(layout: TodoBoardSplitLayout, displayedOpenWidth: Double) -> some View {
-        Rectangle()
-            .fill(.clear)
-            .overlay {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(.secondary.opacity(0.28))
-                    .frame(width: 3)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        transientColumnRatio = splitDragState.update(
-                            translation: Double(value.translation.width),
-                            displayedOpenWidth: displayedOpenWidth, layout: layout)
-                    }
-                    .onEnded { _ in
-                        if let transientColumnRatio {
-                            columnRatio = transientColumnRatio
-                        }
-                        resetSplitDrag()
-                    }
-            )
-            .help("Drag to resize open and done columns")
-    }
-
-    private func resetSplitDrag() {
-        transientColumnRatio = nil
-        splitDragState = TodoBoardSplitDragState()
-    }
-
-    @discardableResult
-    private func ensureDefaultGroup(trigger: TodoBoardDefaultGroupCreationTrigger) -> WorkspaceTodoGroupModel? {
-        if let existing = defaultGroup {
-            defaultGroupId = existing.id
-            return existing
+    private func editTaskButton(_ todo: WorkspaceTodoModel) -> some View {
+        Button { editingTodo = TodoEditorSelection(todo: todo, isNew: false) } label: {
+            Image(systemName: "info.circle")
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help("Edit details")
+        .accessibilityLabel("Edit details for \(todo.title)")
+    }
+
+    private func ensureDefaultGroup(trigger: TodoBoardDefaultGroupCreationTrigger) -> WorkspaceTodoGroupModel? {
+        if let existing = taskGroups.fallback { return existing }
         guard TodoBoardDefaultGroupCreationPolicy.shouldCreateDefaultGroup(
             trigger: trigger,
             hasUsableGroup: false
         ) else {
             return nil
         }
-        let group = WorkspaceTodoGroupModel(workspaceId: workspaceId, title: defaultTodoGroupTitle, sortIndex: nextGroupSortIndex())
+        let group = WorkspaceTodoGroupModel(workspaceId: workspaceId, title: TodoBoardGroups.defaultTitle,
+                                            sortIndex: nextGroupSortIndex())
+        // Save with the task so a failed first save does not leave an empty group.
+        modelContext.insert(group)
+        return group
+    }
+
+    private func addGroup(_ title: String) throws {
+        let group = WorkspaceTodoGroupModel(workspaceId: workspaceId, title: title, sortIndex: nextGroupSortIndex())
         modelContext.insert(group)
         do {
             try modelContext.save()
-            defaultGroupId = group.id
-            return group
+            selectGroup(group.id)
+            onStatus("Added group")
         } catch {
             modelContext.rollback()
-            onStatus(error.localizedDescription)
-            return nil
-        }
-    }
-
-    private func addGroup() {
-        let group = WorkspaceTodoGroupModel(workspaceId: workspaceId, title: "New Group", sortIndex: nextGroupSortIndex())
-        modelContext.insert(group)
-        if save(status: "Added group") {
-            selectedGroupId = group.id
-            startEditingGroup(group)
+            throw error
         }
     }
 
     private func addTodo() {
-        let todo = WorkspaceTodoModel(
-            workspaceId: workspaceId,
-            groupId: selectedGroup?.id,
-            title: "New Task"
-        )
+        let todo = WorkspaceTodoModel(workspaceId: workspaceId, groupId: taskGroups.selected?.id, title: "")
         editingTodo = TodoEditorSelection(todo: todo, isNew: true)
     }
 
     private func toggle(_ todo: WorkspaceTodoModel) {
-        todo.isCompleted.toggle()
-        todo.completedAt = todo.isCompleted ? .now : nil
-        todo.sortIndex = nextTodoSortIndex(groupId: todo.groupId, isCompleted: todo.isCompleted)
-        todo.updatedAt = .now
-        save(status: todo.isCompleted ? "Marked task done" : "Moved task back")
+        moveTask(id: todo.id, to: todo.isCompleted ? .open(todo.groupId) : .done)
     }
 
     private func delete(_ todo: WorkspaceTodoModel) {
         let snapshot = TodoDeletionSnapshot(todo)
         modelContext.delete(todo)
-        if save(status: "Deleted task") {
+        if save(status: "Deleted task. Undo with ⌘Z.") {
             registerTodoDeletionUndo(snapshot)
         }
     }
 
     private func deleteGroup(_ group: WorkspaceTodoGroupModel) {
         guard let fallback = ensureDefaultGroup(trigger: .deleteGroupFallback) else { return }
-        let orderedIds = orderedGroups.map(\.id)
+        let orderedIds = taskGroups.ordered.map(\.id)
         let plan = TodoGroupDeletionPolicy.plan(
             deletingGroupId: group.id,
             defaultGroupId: fallback.id,
@@ -733,121 +609,96 @@ struct WorkspaceTodoBoardView: View {
             return
         }
         let groupSnapshot = TodoGroupDeletionSnapshot(group)
-        let membershipSnapshots = todos
-            .filter { $0.groupId == group.id }
-            .map(TodoGroupMembershipSnapshot.init)
-        for todo in todos where todo.groupId == group.id {
+        let members = todos.filter { $0.workspaceId == workspaceId && $0.groupId == groupSnapshot.id }
+        let snapshots = members.map(TodoGroupMembershipSnapshot.init)
+        let movedAt = Date.now
+        for todo in members {
             todo.groupId = plan.todoTargetGroupId
-            todo.updatedAt = .now
-        }
-        if selectedGroupId == group.id {
-            selectedGroupId = plan.nextSelectedGroupId
+            todo.updatedAt = movedAt
         }
         modelContext.delete(group)
-        if save(status: "Deleted group") {
-            if group.id == defaultGroupId {
-                defaultGroupId = plan.todoTargetGroupId ?? plan.nextSelectedGroupId
+        let impact = members.isEmpty ? "" : " · \(members.count) moved to \(fallback.title)"
+        if save(status: "Deleted \(groupSnapshot.title)\(impact). Undo with ⌘Z.") {
+            if selectedGroupId == groupSnapshot.id {
+                selectedGroupId = plan.nextSelectedGroupId
+                highlightedTaskID = nil
             }
-            registerTodoGroupDeletionUndo(group: groupSnapshot, memberships: membershipSnapshots)
+            let target = TodoUndoTarget(context: modelContext, status: onStatus, selectedGroup: $selectedGroupId)
+            let fallbackID = fallback.id
+            undoManager?.registerUndo(withTarget: modelContext) { _ in
+                MainActor.assumeIsolated {
+                    do {
+                        let status = try TodoDeletionUndo.restore(group: groupSnapshot, memberships: snapshots,
+                            fallbackID: fallbackID, movedAt: movedAt, in: target.context)
+                        target.selectedGroup.wrappedValue = groupSnapshot.id
+                        target.status(status)
+                    } catch {
+                        target.status("Could not undo group deletion. \(error.localizedDescription)")
+                    }
+                }
+            }
+            undoManager?.setActionName(TodoGroupDeletionUndoPolicy.actionName)
         }
     }
 
     private func registerTodoDeletionUndo(_ snapshot: TodoDeletionSnapshot) {
-        let restorePlan = TodoDeletionUndoPolicy.restorePlan(deletedTodoId: snapshot.id)
-        let undoContext = MainActorUndoContext(context: modelContext)
+        let target = TodoUndoTarget(context: modelContext, status: onStatus, selectedGroup: $selectedGroupId)
         undoManager?.registerUndo(withTarget: modelContext) { _ in
             MainActor.assumeIsolated {
-                let context = undoContext.context
-                for step in restorePlan.steps {
-                    switch step {
-                    case .restoreTask(let id):
-                        guard id == snapshot.id else { continue }
-                        context.insert(snapshot.makeModel())
-                    }
-                }
                 do {
-                    try context.save()
-                    onStatus(restorePlan.successStatus)
+                    target.status(try TodoDeletionUndo.restore(task: snapshot, in: target.context))
                 } catch {
-                    context.rollback()
-                    onStatus("Could not undo task deletion: \(error.localizedDescription)")
+                    target.status("Could not undo task deletion. \(error.localizedDescription)")
                 }
             }
         }
         undoManager?.setActionName(TodoDeletionUndoPolicy.actionName)
     }
 
-    private func registerTodoGroupDeletionUndo(group: TodoGroupDeletionSnapshot, memberships: [TodoGroupMembershipSnapshot]) {
-        let restorePlan = TodoGroupDeletionUndoPolicy.restorePlan(
-            deletedGroupId: group.id,
-            memberships: memberships.map { $0.undoRecord() }
-        )
-        let membershipsByTodoID = Dictionary(uniqueKeysWithValues: memberships.map { ($0.todoId, $0) })
-        let undoContext = MainActorUndoContext(context: modelContext)
-        undoManager?.registerUndo(withTarget: modelContext) { _ in
-            MainActor.assumeIsolated {
-                let context = undoContext.context
-                for step in restorePlan.steps {
-                    switch step {
-                    case .restoreGroup(let id):
-                        guard id == group.id else { continue }
-                        context.insert(group.makeModel())
-                    case .restoreTaskMembership(let todoId, let groupId):
-                        guard let snapshot = membershipsByTodoID[todoId],
-                              let todo = fetchTodoForUndo(id: todoId, in: context) else { continue }
-                        todo.groupId = groupId
-                        todo.updatedAt = snapshot.updatedAt
-                    }
-                }
-                do {
-                    try context.save()
-                    selectedGroupId = group.id
-                    onStatus(restorePlan.successStatus)
-                } catch {
-                    context.rollback()
-                    onStatus("Could not undo group deletion: \(error.localizedDescription)")
-                }
-            }
-        }
-        undoManager?.setActionName(TodoGroupDeletionUndoPolicy.actionName)
-    }
-
-    private func moveGroup(id movingID: String, to targetID: String) {
-        guard movingID != targetID else { return }
-        let currentIDs = orderedGroups.map(\.id)
+    private func moveGroup(id movingID: String, to targetID: String) -> Bool {
+        guard movingID != targetID,
+              let moving = groups.first(where: { $0.id == movingID }),
+              let target = groups.first(where: { $0.id == targetID }),
+              moving.isPinned == target.isPinned else { return false }
+        let currentIDs = taskGroups.ordered.map(\.id)
         let moved = TodoBoardOrdering.movedIDs(currentIDs, moving: movingID, to: targetID)
-        guard moved != currentIDs else { return }
-        if renumberGroups(ids: moved) {
-            save(status: "Reordered groups")
-        }
+        guard moved != currentIDs, renumberGroups(ids: moved) else { return false }
+        return save(status: "Reordered groups")
     }
 
-    private func moveTodo(id movingID: String, to targetID: String) {
-        guard movingID != targetID else { return }
-        guard let movingTodo = todos.first(where: { $0.id == movingID }),
-              let targetTodo = todos.first(where: { $0.id == targetID }) else {
-            return
+    @discardableResult
+    private func moveTask(id: String, to destination: TodoBoardChange.Destination,
+                          near target: WorkspaceTodoModel? = nil) -> Bool {
+        guard let task = todos.first(where: { $0.id == id && $0.workspaceId == workspaceId }),
+              target?.id != id else { return false }
+        let resolved = taskGroups
+        let status: String
+        switch destination {
+        case .group(let groupID):
+            guard let group = resolved.ordered.first(where: { $0.id == groupID }),
+                  resolved.effectiveID(task.groupId) != groupID else { return false }
+            status = "Moved task to \(group.title)"
+        case .open:
+            status = task.isCompleted ? "Moved task back" : "Reordered tasks"
+        case .done:
+            status = "Marked task done"
         }
-        let originalGroupId = movingTodo.groupId
-        let originalIsCompleted = movingTodo.isCompleted
-        let targetGroupID = groupId(for: targetTodo)
-        let targetIsCompleted = targetTodo.isCompleted
-        let visibleIDs = orderedTodos(todos.filter { todo in
-            if todo.id == movingID {
-                return true
-            }
-            return todo.isCompleted == targetIsCompleted && groupId(for: todo) == targetGroupID
-        }).map(\.id)
-        let moved = TodoBoardOrdering.movedIDs(visibleIDs, moving: movingID, to: targetID)
-        movingTodo.groupId = targetGroupID
-        movingTodo.isCompleted = targetIsCompleted
-        let membershipChanged = originalGroupId != movingTodo.groupId || originalIsCompleted != movingTodo.isCompleted
-        if membershipChanged {
-            movingTodo.updatedAt = .now
+        let changed = TodoBoardChange.move(task, to: destination)
+        let groupID = resolved.effectiveID(task.groupId)
+        if let target, !target.isCompleted, target.isPinned == task.isPinned {
+            let ordered = TodoBoardProjection.ordered(todos.filter {
+                !$0.isCompleted && resolved.effectiveID($0.groupId) == groupID
+            })
+            let moved = TodoBoardOrdering.movedIDs(ordered.map(\.id), moving: id, to: target.id)
+            guard renumberTodos(ids: moved) || changed else { return false }
+        } else {
+            guard changed else { return false }
+            task.sortIndex = nextTodoSortIndex(groupId: groupID, isCompleted: task.isCompleted, excluding: id)
         }
-        if renumberTodos(ids: moved) || membershipChanged {
-            save(status: "Reordered tasks")
-        }
+        guard save(status: status) else { return false }
+        highlightedTaskID = nil
+        if !task.isCompleted { selectedGroupId = groupID }
+        return true
     }
 
     @discardableResult
@@ -899,7 +750,7 @@ struct WorkspaceTodoBoardView: View {
             onStatus("Group name cannot be empty")
             return
         }
-        guard !(isDefaultGroup(group) && group.title != title) else {
+        guard taskGroups.canRename(group) || group.title == title else {
             onStatus("Default group cannot be renamed")
             return
         }
@@ -920,46 +771,18 @@ struct WorkspaceTodoBoardView: View {
         commitGroupRename(group)
     }
 
-    private func orderedTodos(_ items: [WorkspaceTodoModel]) -> [WorkspaceTodoModel] {
-        let records = items.map {
-            TodoBoardOrderRecord(id: $0.id, title: $0.title, isPinned: $0.isPinned, sortIndex: $0.sortIndex)
-        }
-        let orderedIDs = TodoBoardOrdering.ordered(records).map(\.id)
-        let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-        return orderedIDs.compactMap { byID[$0] }
-    }
-
     private func nextGroupSortIndex() -> Int {
-        (groups.map(\.sortIndex).max() ?? -1) + 1
+        let last = groups.lazy.map(\.sortIndex).max() ?? -1
+        return last == Int.max ? Int.max : last + 1
     }
 
-    private func nextTodoSortIndex(groupId: String?, isCompleted: Bool) -> Int {
-        let matching = todos.filter { self.groupId(for: $0) == groupId && $0.isCompleted == isCompleted }
-        return (matching.map(\.sortIndex).max() ?? -1) + 1
-    }
-
-    private func groupId(for todo: WorkspaceTodoModel) -> String? {
-        todo.groupId ?? defaultGroup?.id
-    }
-
-    private var defaultGroup: WorkspaceTodoGroupModel? {
-        if let defaultGroupId,
-           let group = groups.first(where: { $0.id == defaultGroupId }) {
-            return group
-        }
-        return orderedGroups.first
-    }
-
-    private func initialDefaultGroupId() -> String? {
-        if let titledDefault = groups.first(where: { $0.title == defaultTodoGroupTitle }) {
-            return titledDefault.id
-        }
-        return orderedGroups.first?.id
-    }
-
-    private func isDefaultGroup(_ group: WorkspaceTodoGroupModel) -> Bool {
-        guard let resolvedDefaultGroupId = defaultGroup?.id else { return false }
-        return group.id == resolvedDefaultGroupId
+    private func nextTodoSortIndex(groupId: String?, isCompleted: Bool, excluding id: String? = nil) -> Int {
+        let resolved = taskGroups
+        let last = todos.lazy.filter {
+            // A first group may be inserted in the same transaction as the task.
+            $0.isCompleted == isCompleted && $0.id != id && (resolved.effectiveID($0.groupId) ?? groupId) == groupId
+        }.map(\.sortIndex).max() ?? -1
+        return last == Int.max ? Int.max : last + 1
     }
 
     @discardableResult
@@ -976,7 +799,49 @@ struct WorkspaceTodoBoardView: View {
     }
 }
 
-private struct WorkspaceTodoDetailView: View {
+struct NewTaskGroupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @State private var title = ""
+    @State private var errorMessage: String?
+    let create: (String) throws -> Void
+
+    var body: some View {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 16) {
+            Label("New Group", systemImage: "folder.badge.plus")
+                .font(.title3.weight(.semibold))
+            TextField("Group name", text: $title)
+                .focused($focused)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Group name")
+            if let errorMessage {
+                Text(errorMessage).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Create Group") {
+                    do {
+                        try create(name)
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                        focused = true
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+        .onAppear { focused = true }
+    }
+}
+
+struct WorkspaceTodoDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let todo: WorkspaceTodoModel
     let resources: [ResourcePinModel]
@@ -990,6 +855,8 @@ private struct WorkspaceTodoDetailView: View {
     @State private var dueAt: Date
     @State private var linkedResourceId: String
     @State private var errorMessage: String?
+    @FocusState private var titleFocused: Bool
+    @FocusState private var detailsFocused: Bool
 
     init(todo: WorkspaceTodoModel, resources: [ResourcePinModel], isNew: Bool, onSave: @escaping () throws -> Void) {
         self.todo = todo
@@ -1006,38 +873,45 @@ private struct WorkspaceTodoDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(isNew ? "New Task" : "Task Details")
-                .font(.title3.weight(.semibold))
+            Label(isNew ? "New Task" : "Task Details", systemImage: "checklist")
+                .font(.title2.bold())
 
             LabeledContent("Title") {
-                TextField("Title", text: $title)
+                TextField("What needs to be done?", text: $title)
                     .textFieldStyle(.roundedBorder)
+                    .focused($titleFocused)
                     .accessibilityLabel("Task title")
             }
 
             Text("Details")
                 .font(.subheadline.weight(.semibold))
             TextEditor(text: $details)
+                .font(.body)
+                .focused($detailsFocused)
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .background(.background, in: RoundedRectangle(cornerRadius: 8))
                 .frame(minHeight: 120)
                 .accessibilityLabel("Task details")
                 .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(.quaternary)
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(detailsFocused ? Color.accentColor.opacity(0.7) : Color.secondary.opacity(0.3),
+                                      lineWidth: detailsFocused ? 2 : 1)
+                        .allowsHitTesting(false)
                 }
 
-            DatePicker("Created", selection: $createdAt, displayedComponents: [.date])
-
-            Toggle("Use Due Date", isOn: $hasDueDate)
-            if hasDueDate {
-                DatePicker("Due Date", selection: $dueAt, displayedComponents: [.date])
-            }
-
-            Picker("Linked Resource", selection: $linkedResourceId) {
-                Text("None").tag("")
-                ForEach(resources) { resource in
-                    Text(resource.displayName).tag(resource.id)
+            HStack {
+                Toggle("Due Date", isOn: $hasDueDate)
+                if hasDueDate {
+                    DatePicker("Due Date", selection: $dueAt, displayedComponents: [.date])
+                        .labelsHidden()
+                        .accessibilityLabel("Due date")
                 }
+                Spacer()
+                DatePicker("Created", selection: $createdAt, displayedComponents: [.date])
             }
+
+            TaskResourcePicker(resources: resources, selection: $linkedResourceId)
 
             if let errorMessage {
                 Text(errorMessage)
@@ -1046,24 +920,32 @@ private struct WorkspaceTodoDetailView: View {
             }
 
             HStack {
-                Spacer()
                 Button("Cancel") {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
+                Spacer()
                 Button("Save") {
                     save()
                 }
+                .disabled(isNew && title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && linkedResourceId.isEmpty)
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 350, idealHeight: 390)
+        .onAppear { if isNew { titleFocused = true } }
     }
 
     private func save() {
-        todo.title = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Task" : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard linkedResourceId.isEmpty || resources.contains(where: { $0.id == linkedResourceId }) else {
+            errorMessage = "Choose an available resource or select None."
+            return
+        }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        todo.title = name.isEmpty ? "Untitled Task" : name
         todo.details = details
         todo.createdAt = createdAt
         todo.dueAt = hasDueDate ? dueAt : nil
@@ -1075,6 +957,24 @@ private struct WorkspaceTodoDetailView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+private struct TaskResourcePicker: View {
+    let resources: [ResourcePinModel]
+    @Binding var selection: String
+
+    var body: some View {
+        Picker("Linked Resource", selection: $selection) {
+            Text("None").tag("")
+            if !selection.isEmpty, !resources.contains(where: { $0.id == selection }) {
+                Text("Unavailable").tag(selection)
+            }
+            ForEach(resources) { resource in
+                Text(resource.displayName).tag(resource.id)
+            }
+        }
+        .disabled(resources.isEmpty && selection.isEmpty)
     }
 }
 

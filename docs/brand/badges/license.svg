@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="66" height="28" viewBox="0 0 66 28" role="img">
+  <title>MIT</title>
+  <rect width="66" height="28" rx="7" fill="#e7eff5"/>
+  <path transform="translate(11 6)" d="M4 1h6l3 3v11H4zM10 1v4h3M6 8h5M6 11h4" fill="none" stroke="#173852" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="44.5" y="19" text-anchor="middle" fill="#173852" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,PingFang SC,Microsoft YaHei,sans-serif" font-size="13" font-weight="600">MIT</text>
+</svg>

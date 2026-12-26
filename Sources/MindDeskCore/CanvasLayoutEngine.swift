@@ -28,42 +28,44 @@ public struct CanvasLayoutEdge: Codable, Equatable, Sendable {
 
 public enum CanvasLayoutEngine {
     public static func arrangeGroups(_ nodes: [CanvasLayoutNode], frameIDs: Set<String>, parents: [String: String], lockedIDs: Set<String>, edges: [CanvasLayoutEdge]) -> [CanvasLayoutNode] {
-        guard Set(nodes.map(\.id)).count == nodes.count else { return nodes }
-        let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        let ids = Set(nodes.map(\.id))
+        guard ids.count == nodes.count else { return nodes }
         let frames = nodes.filter { frameIDs.contains($0.id) }
         var owner: [String: String] = [:]
         for node in nodes {
-            if let parent = parents[node.id], parent != node.id, frameIDs.contains(parent), byID[parent] != nil {
+            if let parent = parents[node.id], parent != node.id, frameIDs.contains(parent), ids.contains(parent) {
                 owner[node.id] = parent
             } else {
-                owner[node.id] = frames.filter { frame in
+                owner[node.id] = frames.lazy.filter { frame in
                     frame.id != node.id && frame.width * frame.height > node.width * node.height &&
                     node.x >= frame.x && node.y >= frame.y &&
                     node.x + node.width <= frame.x + frame.width && node.y + node.height <= frame.y + frame.height
-                }.sorted {
+                }.min {
                     let a = $0.width * $0.height, b = $1.width * $1.height
                     return a == b ? $0.id < $1.id : a < b
-                }.first?.id
+                }?.id
             }
         }
         var roots: [String: String] = [:]
-        for node in nodes {
+        for node in nodes where roots[node.id] == nil {
             var id = node.id
             var visited: Set<String> = []
-            while let parent = owner[id] {
+            while roots[id] == nil, let parent = owner[id] {
                 // Corrupt cyclic membership must not split or move a group.
                 guard visited.insert(id).inserted else { return nodes }
                 id = parent
             }
-            roots[node.id] = id
+            let root = roots[id] ?? id
+            roots[id] = root
+            for child in visited { roots[child] = root }
         }
         let groups = Dictionary(grouping: nodes) { roots[$0.id]! }
         let bounds = nodes.filter { roots[$0.id] == $0.id }.map { root in
             let members = groups[root.id]!
-            let x = members.map(\.x).min()!, y = members.map(\.y).min()!
+            let x = members.lazy.map(\.x).min()!, y = members.lazy.map(\.y).min()!
             return CanvasLayoutNode(id: root.id, x: x, y: y,
-                width: members.map { $0.x + $0.width }.max()! - x,
-                height: members.map { $0.y + $0.height }.max()! - y)
+                width: members.lazy.map { $0.x + $0.width }.max()! - x,
+                height: members.lazy.map { $0.y + $0.height }.max()! - y)
         }
         let fixed = Set(lockedIDs.compactMap { roots[$0] })
         let mappedEdges = edges.compactMap { edge -> CanvasLayoutEdge? in
@@ -110,7 +112,8 @@ public enum CanvasLayoutEngine {
         let horizontalSpacing = safeSpacing(horizontalSpacing)
         let verticalSpacing = safeSpacing(verticalSpacing)
         guard !nodes.isEmpty else { return nodes }
-        guard !hasDuplicateIDs(nodes) else {
+        let ids = Set(nodes.map(\.id))
+        guard ids.count == nodes.count else {
             return gridArrange(
                 nodes,
                 columns: disconnectedColumns,
@@ -121,11 +124,10 @@ public enum CanvasLayoutEngine {
             )
         }
 
-        let indexById = Dictionary(nodes.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
         let validEdges = edges.filter { edge in
             edge.sourceNodeId != edge.targetNodeId &&
-            indexById[edge.sourceNodeId] != nil &&
-            indexById[edge.targetNodeId] != nil
+            ids.contains(edge.sourceNodeId) &&
+            ids.contains(edge.targetNodeId)
         }
 
         guard !validEdges.isEmpty else {
@@ -139,10 +141,14 @@ public enum CanvasLayoutEngine {
             )
         }
 
-        let connectedIDs = Set(validEdges.flatMap { [$0.sourceNodeId, $0.targetNodeId] })
+        var connectedIDs: Set<String> = []
+        for edge in validEdges {
+            connectedIDs.insert(edge.sourceNodeId)
+            connectedIDs.insert(edge.targetNodeId)
+        }
         let connectedNodes = nodes.filter { connectedIDs.contains($0.id) }
         let disconnectedNodes = nodes.filter { !connectedIDs.contains($0.id) }
-        let layers = workflowLayers(nodes: connectedNodes, edges: validEdges, indexById: indexById)
+        let layers = workflowLayers(nodes: connectedNodes, edges: validEdges)
         var arranged = arrangeLayers(
             nodes: connectedNodes,
             layers: layers,
@@ -212,78 +218,47 @@ public enum CanvasLayoutEngine {
 
     private static func workflowLayers(
         nodes: [CanvasLayoutNode],
-        edges: [CanvasLayoutEdge],
-        indexById: [String: Int]
+        edges: [CanvasLayoutEdge]
     ) -> [[String]] {
-        let nodeIDs = Set(nodes.map(\.id))
-        var adjacency: [String: [String]] = Dictionary(nodes.map { ($0.id, []) }, uniquingKeysWith: { first, _ in first })
-        var incomingCount: [String: Int] = Dictionary(nodes.map { ($0.id, 0) }, uniquingKeysWith: { first, _ in first })
-
-        for edge in edges where nodeIDs.contains(edge.sourceNodeId) && nodeIDs.contains(edge.targetNodeId) {
+        var adjacency: [String: [String]] = [:]
+        var incomingCount: [String: Int] = [:]
+        for edge in edges {
             adjacency[edge.sourceNodeId, default: []].append(edge.targetNodeId)
             incomingCount[edge.targetNodeId, default: 0] += 1
         }
 
-        var layerById: [String: Int] = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, 0) })
-        var visitOrder: [String: Int] = [:]
-        var ready = nodes
-            .filter { incomingCount[$0.id, default: 0] == 0 }
-            .map(\.id)
-            .sorted { (indexById[$0] ?? 0) < (indexById[$1] ?? 0) }
-        var readyOrder = Dictionary(uniqueKeysWithValues: ready.enumerated().map { ($0.element, $0.offset) })
-        var nextReadyOrder = ready.count
-        var visited: Set<String> = []
-
-        while !ready.isEmpty {
-            ready.sort {
-                let lhsLayer = layerById[$0, default: 0]
-                let rhsLayer = layerById[$1, default: 0]
-                if lhsLayer != rhsLayer { return lhsLayer < rhsLayer }
-                let lhsReady = readyOrder[$0] ?? Int.max
-                let rhsReady = readyOrder[$1] ?? Int.max
-                if lhsReady != rhsReady { return lhsReady < rhsReady }
-                return (indexById[$0] ?? 0) < (indexById[$1] ?? 0)
-            }
-            let id = ready.removeFirst()
-            guard !visited.contains(id) else { continue }
-            visited.insert(id)
-            visitOrder[id] = visitOrder.count
-
+        // The final incoming edge makes a target ready one layer after its
+        // latest predecessor. A FIFO therefore visits layers in order and
+        // preserves the order in which peers became ready, even on wide fans.
+        var ordered = nodes.compactMap { incomingCount[$0.id] == nil ? $0.id : nil }
+        var layerByID: [String: Int] = [:]
+        var cursor = 0
+        while cursor < ordered.count {
+            let id = ordered[cursor]
+            cursor += 1
             for target in adjacency[id, default: []] {
-                layerById[target] = max(layerById[target, default: 0], layerById[id, default: 0] + 1)
+                layerByID[target] = max(layerByID[target, default: 0], layerByID[id, default: 0] + 1)
                 incomingCount[target, default: 0] -= 1
-                if incomingCount[target, default: 0] == 0 {
-                    if readyOrder[target] == nil {
-                        readyOrder[target] = nextReadyOrder
-                        nextReadyOrder += 1
-                    }
-                    ready.append(target)
-                }
+                if incomingCount[target] == 0 { ordered.append(target) }
             }
         }
 
-        let cycleNodes = nodes
-            .filter { !visited.contains($0.id) }
-            .sorted { (indexById[$0.id] ?? 0) < (indexById[$1.id] ?? 0) }
-        for node in cycleNodes {
-            let incomingLayers = edges
-                .filter { $0.targetNodeId == node.id && nodeIDs.contains($0.sourceNodeId) }
-                .compactMap { layerById[$0.sourceNodeId] }
-            if let maxIncoming = incomingLayers.max() {
-                layerById[node.id] = max(layerById[node.id, default: 0], maxIncoming + 1)
+        if ordered.count < nodes.count {
+            // Keep the existing deterministic cycle fallback: process remaining
+            // nodes in document order, using incoming layers known at that step.
+            var incoming: [String: [String]] = [:]
+            for edge in edges where incomingCount[edge.targetNodeId, default: 0] > 0 {
+                incoming[edge.targetNodeId, default: []].append(edge.sourceNodeId)
             }
-            visitOrder[node.id] = visitOrder.count
+            for node in nodes where incomingCount[node.id, default: 0] > 0 {
+                let sourceLayer = incoming[node.id, default: []].lazy.map { layerByID[$0, default: 0] }.max() ?? 0
+                layerByID[node.id] = max(layerByID[node.id, default: 0], sourceLayer + 1)
+                ordered.append(node.id)
+            }
         }
 
-        let grouped = Dictionary(grouping: nodes.map(\.id)) { layerById[$0, default: 0] }
-        return grouped.keys.sorted().map { layer in
-            grouped[layer, default: []].sorted {
-                let lhsOrder = visitOrder[$0] ?? Int.max
-                let rhsOrder = visitOrder[$1] ?? Int.max
-                if lhsOrder != rhsOrder { return lhsOrder < rhsOrder }
-                return (indexById[$0] ?? 0) < (indexById[$1] ?? 0)
-            }
-        }
+        let layers = Dictionary(grouping: ordered) { layerByID[$0, default: 0] }
+        return layers.keys.sorted().map { layers[$0, default: []] }
     }
 
     private static func arrangeLayers(
@@ -326,10 +301,6 @@ public enum CanvasLayoutEngine {
                 height: nonNegativeFinite(node.height)
             )
         }
-    }
-
-    private static func hasDuplicateIDs(_ nodes: [CanvasLayoutNode]) -> Bool {
-        Set(nodes.map(\.id)).count != nodes.count
     }
 
     private static func safeSpacing(_ value: Double) -> Double {
@@ -401,18 +372,12 @@ public enum CanvasLayoutEngine {
         horizontalSpacing: Double,
         verticalSpacing: Double
     ) -> [CanvasLayoutNode] {
-        let safeColumns = max(columns, 1)
-        let columnWidths = (0..<safeColumns).map { column in
-            nodes.enumerated()
-                .filter { $0.offset % safeColumns == column }
-                .map(\.element.width)
-                .max() ?? 0
-        }
-        let rows = stride(from: 0, to: nodes.count, by: safeColumns).map { rowStart in
-            Array(nodes[rowStart..<min(rowStart + safeColumns, nodes.count)])
-        }
-        let rowHeights = rows.map { row in
-            row.map(\.height).max() ?? 0
+        guard !nodes.isEmpty else { return [] }
+        let safeColumns = min(max(columns, 1), nodes.count)
+        var columnWidths = Array(repeating: 0.0, count: safeColumns)
+        for (index, node) in nodes.enumerated() {
+            let column = index % safeColumns
+            columnWidths[column] = max(columnWidths[column], node.width)
         }
 
         var xOffsets: [Double] = []
@@ -422,16 +387,18 @@ public enum CanvasLayoutEngine {
             nextX += width + horizontalSpacing
         }
 
-        var arranged: [CanvasLayoutNode] = []
+        var arranged = nodes
         var nextY = startY
-        for (rowIndex, row) in rows.enumerated() {
-            for (column, node) in row.enumerated() {
-                var arrangedNode = node
-                arrangedNode.x = xOffsets[column]
-                arrangedNode.y = nextY
-                arranged.append(arrangedNode)
+        var rowHeight = 0.0
+        for index in arranged.indices {
+            let column = index % safeColumns
+            if index > 0, column == 0 {
+                nextY += rowHeight + verticalSpacing
+                rowHeight = 0
             }
-            nextY += rowHeights[rowIndex] + verticalSpacing
+            rowHeight = max(rowHeight, arranged[index].height)
+            arranged[index].x = xOffsets[column]
+            arranged[index].y = nextY
         }
         return arranged
     }

@@ -1,9 +1,60 @@
+import Darwin
 import Foundation
 import MindDeskCore
 import XCTest
 @testable import MindDesk
 
 final class LibraryFilteringTests: XCTestCase {
+    /// Alternate baseline and current order in one Release process on the same synthetic objects.
+    func testResourceOrderingPerformance() throws {
+        guard ProcessInfo.processInfo.environment["MINDDESK_BENCHMARKS"] == "1" else {
+            throw XCTSkip("Opt-in resource ordering benchmark")
+        }
+        for tied in [false, true] {
+            let resources = (0..<4_096).map { index in
+                let item = resource(index, title: "Research \(index).pdf")
+                item.sortIndex = index * 997 % 311
+                item.updatedAt = Date(timeIntervalSince1970: Double(tied ? 0 : index))
+                return item
+            }
+            let expected = legacyOrder(resources).map(\.id)
+            XCTAssertEqual(ResourceListOrderingPolicy.ordered(resources).map(\.id), expected)
+            var cpu = [[Double](), [Double]()]
+            var wall = cpu
+            for round in 0..<7 {
+                for version in (round.isMultiple(of: 2) ? [0, 1] : [1, 0]) {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let ticks = clock()
+                    let result = autoreleasepool {
+                        version == 0 ? legacyOrder(resources) : ResourceListOrderingPolicy.ordered(resources)
+                    }
+                    cpu[version].append(Double(clock() - ticks) * 1000 / Double(CLOCKS_PER_SEC))
+                    wall[version].append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                    XCTAssertEqual(result.map(\.id), expected)
+                }
+            }
+            for i in 0...1 {
+                print("MINDDESK_BENCH resource_sort tied=\(tied) baseline=\(i == 0) median_ms=\(wall[i].sorted()[3]) cpu_ms=\(cpu[i].sorted()[3]) samples=\(wall[i])")
+            }
+        }
+    }
+
+    func testResourceSortKeepsDatePriorityAndResolvesOnlyExactTiesByDisplayNameAndID() {
+        let resources = (0..<257).map { index in
+            let item = resource(index, title: "Title \(index)")
+            item.originalName = ["café", "cafe", "Agenda", "agenda", "file-10", "file-2"][index % 6]
+            item.customName = index.isMultiple(of: 3) ? "Review" : ""
+            item.updatedAt = Date(timeIntervalSince1970: Double(index % 5))
+            item.sortIndex = index % 7 - 2
+            return item
+        }
+        for input in [[], [resources[0]], resources, Array(resources.reversed())] {
+            XCTAssertEqual(ResourceListOrderingPolicy.ordered(input).map(\.id), legacyOrder(input).map(\.id))
+        }
+        resources[0].customName = "New title"
+        resources[1].sortIndex = Int.min
+        XCTAssertEqual(ResourceListOrderingPolicy.ordered(resources).map(\.id), legacyOrder(resources).map(\.id))
+    }
     func testResourceFilteringPreservesCachedFallbackAndWorkspaceSearchSemantics() {
         let cached = resource(0, title: "Hidden title", note: "Invisible note")
         cached.searchText = "cached-only boundary"
@@ -95,7 +146,7 @@ final class LibraryFilteringTests: XCTestCase {
             guard let type else { return true }
             return resource.targetType == type
         }
-        let ordered = ResourceListOrderingPolicy.ordered(typed)
+        let ordered = legacyOrder(typed)
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return ordered }
         return ordered.filter { resource in
@@ -104,6 +155,16 @@ final class LibraryFilteringTests: XCTestCase {
                    resource.note, resource.tagsText].joined(separator: " ").lowercased() : resource.searchText
             let workspaces = usage[resource.id, default: []].map(\.title).joined(separator: " ").lowercased()
             return "\(cached) \(workspaces)".contains(query)
+        }
+    }
+
+    private func legacyOrder(_ resources: [ResourcePinModel]) -> [ResourcePinModel] {
+        resources.sorted {
+            if $0.sortIndex != $1.sortIndex { return $0.sortIndex < $1.sortIndex }
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            let comparison = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
+            if comparison != .orderedSame { return comparison == .orderedAscending }
+            return $0.id < $1.id
         }
     }
 

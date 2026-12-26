@@ -401,7 +401,7 @@ public enum CanvasAnimationFrameRateSettingsDescriptor {
     public static let preferenceKey = AppPreferenceKeys.canvasAnimationFrameRate
     public static let defaultRawValue = AppPreferenceDefaults.canvasAnimationFrameRate
     public static let title = "Link Animation Smoothness"
-    public static let helpText = "Link Animation Smoothness sets the maximum target for animated glow smoothness, not a guaranteed constant frame rate. Reduce Motion, active interactions, zoomed out below the baseline, dense canvas safeguards, and other performance limits can degrade or pause animation to keep input responsive."
+    public static let helpText = "Link Animation Smoothness sets the maximum target for animated glow smoothness, not a guaranteed constant frame rate. Reduce Motion, active interactions and dense canvas safeguards can degrade or pause animation. Link flow can continue when zoomed out below the baseline. It pauses in inactive or covered windows, in Low Power Mode and under high thermal load."
     public static let optionRawValues = CanvasAnimationFrameRate.allCases.map(\.rawValue)
 }
 

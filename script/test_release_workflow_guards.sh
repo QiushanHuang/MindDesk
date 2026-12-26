@@ -17,6 +17,7 @@ before() {
 for file in "$PACKAGE" "$CI" "$RELEASE"; do
   contains "$file" "--package-manifest-only"
   before "$file" "--package-manifest-only" "swift build"
+  contains "$file" 'swift build --build-system native'
   forbids "$file" "dist/**"
   forbids "$file" "--clobber"
 done
@@ -37,6 +38,7 @@ contains "$PACKAGE" 'compare_bundle_manifest "$DMG_MOUNT/$APP_DISPLAY_NAME.app"'
 forbids "$PACKAGE" '"$ROOT_DIR/.build'
 
 for workflow in "$CI" "$RELEASE"; do
+  before "$workflow" './script/verify_release_metadata.sh' 'swift build'
   contains "$workflow" 'SOURCE_HEAD=$(git rev-parse HEAD)'
   contains "$workflow" 'id: verified_release_artifacts'
   contains "$workflow" '--scratch-path "$scratch"'

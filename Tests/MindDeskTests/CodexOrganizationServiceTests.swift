@@ -3,6 +3,92 @@ import XCTest
 
 @MainActor
 final class CodexOrganizationServiceTests: XCTestCase {
+    func testQuietFixtureWaitCost() async throws {
+        guard ProcessInfo.processInfo.environment["MINDDESK_ORGANIZER_BENCHMARK"] == "1" else {
+            throw XCTSkip("Opt-in local fixture benchmark")
+        }
+        let executable = try fixture("""
+        /bin/sleep 2
+        /usr/bin/printf '%s' '{"summary":"Quiet","groups":[],"tasks":[]}' > result.json
+        """)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+        let start = ContinuousClock.now
+        let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+        let result = try await CodexOrganizationService(executableURL: executable).generate(request: sampleRequest(.summarize))
+        let elapsed = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - cpu
+        print("Organizer benchmark quietFixture=\(ContinuousClock.now - start) testProcessCPUms=\(Double(elapsed)/1_000_000)")
+        XCTAssertEqual(result.summary, "Quiet")
+    }
+
+    func testOverflowOnEitherPipeOrInResultStopsTheProcess() async throws {
+        for output in [">result.json", ">&2", ""] {
+            let executable = try fixture("""
+            /usr/bin/head -c 550000 /dev/zero \(output)
+            exec /bin/sleep 5
+            """)
+            defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+            do {
+                _ = try await CodexOrganizationService(executableURL: executable, timeout: 2).generate(request: sampleRequest(.summarize))
+                XCTFail("Expected overflow")
+            } catch OrganizationError.outputTooLarge { }
+        }
+    }
+
+    func testNoResultOrInvalidOutputReturnsARecoverablePreviewError() async throws {
+        for command in ["exit 0", "echo broken >result.json", "/bin/mkdir result.json",
+                        #"/usr/bin/printf '%s' '{"summary":"Indirect","groups":[],"tasks":[]}' >other.json && /bin/ln -s other.json result.json"#] {
+            let executable = try fixture(command)
+            defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+            do {
+                _ = try await CodexOrganizationService(executableURL: executable).generate(request: sampleRequest(.summarize))
+                XCTFail("Expected invalid preview")
+            } catch OrganizationError.invalidProposal { }
+        }
+    }
+
+    func testBothPipesShareABudgetEvenWhenTheChildExitsImmediately() async throws {
+        let executable = try fixture("""
+        /usr/bin/printf '%s' '{"summary":"Fixture summary","groups":[],"tasks":[]}' > result.json
+        /usr/bin/head -c 260000 /dev/zero
+        /usr/bin/head -c 260000 /dev/zero >&2
+        """)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+        do {
+            _ = try await CodexOrganizationService(executableURL: executable, timeout: 2).generate(request: sampleRequest(.summarize))
+            XCTFail("Both output channels must be drained before accepting a successful exit")
+        } catch OrganizationError.outputTooLarge { }
+    }
+
+    func testResultWatchFollowsAtomicReplacementAndCatchesSubsequentGrowth() async throws {
+        let executable = try fixture("""
+        /usr/bin/printf 'first' >result.json
+        /usr/bin/printf 'second' >replacement
+        /bin/mv replacement result.json
+        /bin/sleep 0.1
+        /usr/bin/head -c 520000 /dev/zero >>result.json
+        exec /bin/sleep 5
+        """)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+        do {
+            _ = try await CodexOrganizationService(executableURL: executable, timeout: 2).generate(request: sampleRequest(.summarize))
+            XCTFail("Expected overflow before the process timeout")
+        } catch OrganizationError.outputTooLarge { }
+    }
+
+    func testTimeoutCleansUpAChildThatIgnoresTermination() async throws {
+        let executable = try fixture("""
+        trap '' TERM
+        exec /bin/sleep 5
+        """)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+        let start = ContinuousClock.now
+        do {
+            _ = try await CodexOrganizationService(executableURL: executable, timeout: 0.15).generate(request: sampleRequest(.summarize))
+            XCTFail("Expected timeout")
+        } catch OrganizationError.timedOut { }
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+    }
+
     func testSignedInCodexProducesSyntheticPreview() async throws {
         guard ProcessInfo.processInfo.environment["MINDDESK_ORGANIZER_LIVE_SMOKE"] == "1" else {
             throw XCTSkip("Opt-in synthetic local Codex integration")

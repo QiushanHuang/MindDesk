@@ -12,19 +12,33 @@ struct ResourceWorkspaceUsage: Identifiable, Hashable {
 
 enum ResourceListOrderingPolicy {
     static func ordered(_ resources: [ResourcePinModel]) -> [ResourcePinModel] {
-        resources.sorted {
-            if $0.sortIndex != $1.sortIndex {
-                return $0.sortIndex < $1.sortIndex
+        guard resources.count > 1 else { return resources }
+        // SwiftData property reads and trimming names inside the comparator
+        // otherwise repeat at every step of the sort.
+        var ranks = resources.map { (item: $0, index: $0.sortIndex, date: $0.updatedAt) }
+        ranks.sort { $0.index == $1.index ? $0.date > $1.date : $0.index < $1.index }
+        var result: [ResourcePinModel] = []
+        result.reserveCapacity(ranks.count)
+        var start = 0
+        while start < ranks.count {
+            var end = start + 1
+            while end < ranks.count, ranks[start].index == ranks[end].index, ranks[start].date == ranks[end].date {
+                end += 1
             }
-            if $0.updatedAt != $1.updatedAt {
-                return $0.updatedAt > $1.updatedAt
+            if end == start + 1 {
+                result.append(ranks[start].item)
+            } else {
+                // Only a genuine tie needs display names. Compute each once.
+                var ties = ranks[start..<end].map { (item: $0.item, name: $0.item.displayName, id: $0.item.id) }
+                ties.sort {
+                    let comparison = $0.name.localizedCaseInsensitiveCompare($1.name)
+                    return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
+                }
+                result.append(contentsOf: ties.lazy.map(\.item))
             }
-            let displayComparison = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
-            if displayComparison != .orderedSame {
-                return displayComparison == .orderedAscending
-            }
-            return $0.id < $1.id
+            start = end
         }
+        return result
     }
 }
 
@@ -39,15 +53,19 @@ enum ResourceListFilteringPolicy {
         let matching = resources.filter { resource in
             if let targetFilter, resource.targetType != targetFilter { return false }
             guard !query.isEmpty else { return true }
-            let cached = resource.searchText.isEmpty ? [
+            let stored = resource.searchText
+            let cached = stored.isEmpty ? [
                 resource.title,
                 resource.originalName,
                 resource.customName,
                 resource.displayPath,
                 resource.note,
                 resource.tagsText
-            ].joined(separator: " ").lowercased() : resource.searchText
-            let usage = workspaceUsageByResourceID[resource.id, default: []].map(\.title).joined(separator: " ").lowercased()
+            ].joined(separator: " ").lowercased() : stored
+            guard let workspaces = workspaceUsageByResourceID[resource.id], !workspaces.isEmpty else {
+                return cached.contains(query)
+            }
+            let usage = workspaces.map(\.title).joined(separator: " ").lowercased()
             return "\(cached) \(usage)".contains(query)
         }
         return ResourceListOrderingPolicy.ordered(matching)
@@ -136,6 +154,58 @@ enum ResourceRowGestureActionPolicy {
     static let doubleClickActionID: ResourceRowActionID = .open
 }
 
+@MainActor
+enum ResourceFinderAccess {
+    static func show(_ resource: ResourcePinModel, open: Bool, in context: ModelContext, onStatus: (String) -> Void) {
+        let opensFolder = open && ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw) == .open
+        perform(resource, actionName: opensFolder ? "Opened in Finder" : "Revealed in Finder",
+                in: context, onStatus: onStatus) { url in
+            if opensFolder { try FinderService().open(url) }
+            else { try FinderService().reveal(url) }
+            if open { resource.lastOpenedAt = .now }
+        }
+    }
+
+    static func perform(_ resource: ResourcePinModel, actionName: String, in context: ModelContext,
+                        onStatus: (String) -> Void, action: (URL) throws -> Void) {
+        let service = BookmarkService()
+        let url: URL
+        do {
+            url = try service.resolveAuthorizedBookmark(resource.securityScopedBookmarkData,
+                                                         fallbackPath: resource.lastResolvedPath,
+                                                         statusRaw: resource.statusRaw).url
+            try service.access(url) { try action(url) }
+        } catch {
+            resource.status = ResourceAccessStatusResolver.failureStatus(for: error, fallbackPath: resource.lastResolvedPath)
+            do { try context.save() } catch { context.rollback() }
+            onStatus(error.localizedDescription)
+            return
+        }
+        // A successful Finder action cannot be rolled back by a later metadata save failure.
+        recordAccess(resource, path: url.path, actionName: actionName, onStatus: onStatus,
+                     save: { try context.save() }, rollback: { context.rollback() })
+    }
+
+    static func recordAccess(_ resource: ResourcePinModel, path: String, actionName: String,
+                             onStatus: (String) -> Void, save: () throws -> Void, rollback: () -> Void) {
+        let message = "\(actionName) \(resource.displayName)"
+        if resource.lastResolvedPath != path || resource.displayPath != path {
+            resource.lastResolvedPath = path
+            resource.displayPath = path
+            resource.refreshSearchText()
+        }
+        resource.status = .available
+        resource.updatedAt = .now
+        do {
+            try save()
+            onStatus(message)
+        } catch {
+            rollback()
+            onStatus("\(message), but could not update metadata. \(error.localizedDescription)")
+        }
+    }
+}
+
 struct ResourceListView: View {
     @Environment(\.modelContext) private var modelContext
     let title: String
@@ -168,24 +238,20 @@ struct ResourceListView: View {
     var body: some View {
         let visibleResources = filteredResources
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(title)
-                    .font(.headline)
-                Spacer()
-                Button {
-                    addResource()
-                } label: {
+            LibrarySectionHeader(title: title, count: visibleResources.count,
+                                 prompt: "Search resources", query: $searchText) {
+                Button(action: addResource) {
                     Label("Add Resource", systemImage: "plus")
                 }
+                .help("Add resource")
             }
-            TextField("Search resources", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("Search resources")
 
             GeometryReader { proxy in
                 let compact = proxy.size.width < ResourceListLayout.compactWidthThreshold
                 VStack(spacing: 0) {
-                    ResourceListHeader(compact: compact)
+                    if !compact {
+                        ResourceListHeader(showsWorkspaces: !workspaceUsageByResourceID.isEmpty)
+                    }
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             if visibleResources.isEmpty {
@@ -197,6 +263,7 @@ struct ResourceListView: View {
                                         resource: resource,
                                         workspaceUsage: workspaceUsageByResourceID[resource.id, default: []],
                                         compact: compact,
+                                        showsWorkspaces: !workspaceUsageByResourceID.isEmpty,
                                         onOpen: { performResourceAction(resource, action: .open) },
                                         onReveal: { performResourceAction(resource, action: .reveal) },
                                         onCopy: { performResourceAction(resource, action: .copy) },
@@ -242,6 +309,7 @@ struct ResourceListView: View {
                 } catch {
                     modelContext.rollback()
                     onStatus(error.localizedDescription)
+                    throw error
                 }
             }
         }
@@ -328,48 +396,7 @@ struct ResourceListView: View {
             return
         }
 
-        let bookmarkService = BookmarkService()
-        do {
-            let resolved = try bookmarkService.resolveAuthorizedBookmark(
-                resource.securityScopedBookmarkData,
-                fallbackPath: resource.lastResolvedPath,
-                statusRaw: resource.statusRaw
-            )
-            let url = resolved.url
-            try bookmarkService.access(url) {
-                switch action {
-                case .open:
-                    switch ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw) {
-                    case .open:
-                        try FinderService().open(url)
-                    case .reveal:
-                        try FinderService().reveal(url)
-                    }
-                    resource.lastOpenedAt = .now
-                    resource.status = .available
-                    onStatus("Opened \(resource.displayName) in Finder")
-                case .reveal:
-                    try FinderService().reveal(url)
-                    resource.status = .available
-                    onStatus("Revealed \(resource.displayName) in Finder")
-                case .copy:
-                    break
-                }
-            }
-            resource.lastResolvedPath = url.path
-            resource.displayPath = url.path
-            resource.refreshSearchText()
-            resource.updatedAt = .now
-            try modelContext.save()
-        } catch {
-            resource.status = ResourceAccessStatusResolver.failureStatus(for: error, fallbackPath: resource.lastResolvedPath)
-            do {
-                try modelContext.save()
-            } catch {
-                modelContext.rollback()
-            }
-            onStatus(error.localizedDescription)
-        }
+        ResourceFinderAccess.show(resource, open: action == .open, in: modelContext, onStatus: onStatus)
     }
 
     private func createAlias(for resource: ResourcePinModel) {
@@ -397,7 +424,13 @@ struct ResourceListView: View {
                 aliasTargetBookmarkData: resource.securityScopedBookmarkData
             )
             modelContext.insert(aliasRecord)
-            try modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                modelContext.rollback()
+                onStatus("Created Finder alias, but could not save its record. \(error.localizedDescription)")
+                return
+            }
             MindDeskHiddenMaintenanceLogger.log(.finderAliasCreateResult(
                 sourceObjectType: aliasRecord.sourceObjectType,
                 status: aliasRecord.statusRaw,
@@ -448,74 +481,46 @@ struct ResourcePreviewView: View {
     let onInspect: (InspectorSelection) -> Void
     let onRemove: (ResourcePinModel) -> Void
     private(set) var clipboardService: ClipboardService = ClipboardService()
-    @State private var folderItems: [FolderPreviewItem] = []
-    @State private var isLoadingFolder = false
-    @State private var previewError: String?
-    @State private var folderPreviewTask: Task<Void, Never>?
+    @State private var preview: (request: ResourcePreviewRequest, items: [FolderPreviewItem], error: String?)?
+    @State private var refreshRevision = 0
     @State private var renamingResource: ResourcePinModel?
 
     var body: some View {
+        let request = ResourcePreviewRequest(resource, revision: refreshRevision)
         VStack(alignment: .leading, spacing: 14) {
             resourceHeader
             Divider()
-
-            if resource.targetType == .folder {
-                folderPreview
+            if request.isFolder {
+                folderPreview(request)
+                    .task(id: request) { await loadFolderContents(request) }
             } else {
-                filePreview
+                filePreview(request)
             }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear {
-            onInspect(.resource(resource.id))
-            previewError = nil
-            if resource.targetType == .folder {
-                loadFolderContents()
-            }
+        .onChange(of: request) { _, current in
+            if preview?.request != current { preview = nil }
         }
-        .onChange(of: resource.id) { _, _ in
-            onInspect(.resource(resource.id))
-            folderPreviewTask?.cancel()
-            folderItems = []
-            previewError = nil
-            if resource.targetType == .folder {
-                loadFolderContents()
-            }
-        }
-        .onChange(of: resource.statusRaw) { _, _ in
-            previewError = nil
-        }
-        .onChange(of: resource.lastResolvedPath) { _, _ in
-            previewError = nil
-        }
-        .onChange(of: resource.securityScopedBookmarkData) { _, _ in
-            previewError = nil
-            if resource.targetType == .folder {
-                loadFolderContents()
-            }
-        }
-        .onDisappear {
-            folderPreviewTask?.cancel()
-            folderPreviewTask = nil
-        }
+        .onDisappear { preview = nil }
         .sheet(item: $renamingResource) { resource in
             ResourceRenameSheet(resource: resource) {
-                resource.refreshSearchText()
-                resource.updatedAt = .now
                 do {
                     try modelContext.save()
                     onStatus("Renamed MindDesk metadata: \(resource.displayName)")
                 } catch {
                     modelContext.rollback()
                     onStatus(error.localizedDescription)
+                    throw error
                 }
             }
         }
     }
 
     private var resourceHeader: some View {
-        HStack(alignment: .top, spacing: 14) {
+        let canOpen = ResourceAuthorizationPolicy.canAccessFileSystem(
+            status: resource.statusRaw, hasBookmarkData: resource.securityScopedBookmarkData != nil)
+        return HStack(alignment: .top, spacing: 10) {
             Image(systemName: resource.targetType == .folder ? "folder.fill" : "doc.fill")
                 .font(.system(size: 30))
                 .foregroundStyle(resource.targetType == .folder ? Color.accentColor : Color.secondary)
@@ -525,11 +530,15 @@ struct ResourcePreviewView: View {
                 HStack(spacing: 8) {
                     Text(resource.displayName)
                         .font(.title2.bold())
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .help(resource.displayName)
                     if resource.isPinned {
                         Label("Pinned", systemImage: "pin.fill")
+                            .labelStyle(.iconOnly)
                             .font(.caption)
                             .foregroundStyle(Color.accentColor)
+                            .help("Pinned")
                     }
                 }
                 Text(resource.displayPath)
@@ -546,17 +555,19 @@ struct ResourcePreviewView: View {
                 }
             }
 
-            Spacer(minLength: 12)
+            Spacer(minLength: 2)
 
             HStack(spacing: 8) {
-                Button {
-                    performResourceAction(.open)
-                } label: {
-                    Label(resource.targetType == .folder ? "Open Folder" : "Show in Finder", systemImage: "arrow.up.forward.app")
+                if canOpen {
+                    Button {
+                        performResourceAction(.open)
+                    } label: {
+                        Label(resource.targetType == .folder ? "Open Folder" : "Show in Finder", systemImage: "arrow.up.forward.app")
+                    }
                 }
                 Menu {
                     Button("Copy Full Path") { performResourceAction(.copy) }
-                    if resource.targetType == .folder {
+                    if canOpen && resource.targetType == .folder {
                         Button("Reveal in Finder") { performResourceAction(.reveal) }
                     }
                     Button("Show Details") {
@@ -578,24 +589,25 @@ struct ResourcePreviewView: View {
         }
     }
 
-    private var folderPreview: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func folderPreview(_ request: ResourcePreviewRequest) -> some View {
+        let loaded = preview?.request == request
+        let folderItems = loaded ? (preview?.items ?? []) : []
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Folder Contents")
                     .font(.headline)
                 Spacer()
-                Button {
-                    loadFolderContents()
-                } label: {
+                Button { refreshRevision &+= 1 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
+                .disabled(!loaded)
             }
 
-            if isLoadingFolder {
-                ProgressView("Loading folder...")
+            if !loaded {
+                ProgressView("Loading folder…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let previewError {
+            } else if let previewError = preview?.error {
                 ContentUnavailableView {
                     Label("Folder unavailable", systemImage: "exclamationmark.triangle")
                 } description: {
@@ -629,12 +641,12 @@ struct ResourcePreviewView: View {
         }
     }
 
-    private var filePreview: some View {
+    private func filePreview(_ request: ResourcePreviewRequest) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Quick Preview")
                 .font(.headline)
 
-            if let previewError {
+            if preview?.request == request, let previewError = preview?.error {
                 ContentUnavailableView {
                     Label("Preview unavailable", systemImage: "doc")
                 } description: {
@@ -658,8 +670,9 @@ struct ResourcePreviewView: View {
                     fallbackPath: resource.lastResolvedPath,
                     statusRaw: resource.statusRaw
                 ) { message in
-                    previewError = message
+                    preview = (request, [], message)
                 }
+                .id(request.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay {
@@ -692,73 +705,17 @@ struct ResourcePreviewView: View {
             return
         }
 
-        let bookmarkService = BookmarkService()
-        do {
-            let resolved = try bookmarkService.resolveAuthorizedBookmark(
-                resource.securityScopedBookmarkData,
-                fallbackPath: resource.lastResolvedPath,
-                statusRaw: resource.statusRaw
-            )
-            try bookmarkService.access(resolved.url) {
-                switch action {
-                case .open:
-                    switch ResourceFinderRouting.doubleClickAction(forTargetType: resource.targetTypeRaw) {
-                    case .open:
-                        try FinderService().open(resolved.url)
-                    case .reveal:
-                        try FinderService().reveal(resolved.url)
-                    }
-                    resource.lastOpenedAt = .now
-                    onStatus("Opened \(resource.displayName) in Finder")
-                case .reveal:
-                    try FinderService().reveal(resolved.url)
-                    onStatus("Revealed \(resource.displayName) in Finder")
-                case .copy:
-                    break
-                }
-            }
-            resource.lastResolvedPath = resolved.url.path
-            resource.displayPath = resolved.url.path
-            resource.status = .available
-            resource.updatedAt = .now
-            resource.refreshSearchText()
-            try modelContext.save()
-        } catch {
-            resource.status = ResourceAccessStatusResolver.failureStatus(for: error, fallbackPath: resource.lastResolvedPath)
-            do {
-                try modelContext.save()
-            } catch {
-                modelContext.rollback()
-            }
-            onStatus(error.localizedDescription)
-        }
+        ResourceFinderAccess.show(resource, open: action == .open, in: modelContext, onStatus: onStatus)
     }
 
-    private func loadFolderContents() {
-        guard resource.targetType == .folder else { return }
-        let bookmarkData = resource.securityScopedBookmarkData
-        let fallbackPath = resource.lastResolvedPath
-        let statusRaw = resource.statusRaw
-        folderPreviewTask?.cancel()
-        isLoadingFolder = true
-        previewError = nil
-
-        folderPreviewTask = Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                Result {
-                    try FolderPreviewService().contents(bookmarkData: bookmarkData, fallbackPath: fallbackPath, statusRaw: statusRaw)
-                }
-            }.value
-
+    private func loadFolderContents(_ request: ResourcePreviewRequest) async {
+        do {
+            let items = try await request.contents()
             guard !Task.isCancelled else { return }
-            isLoadingFolder = false
-            switch result {
-            case .success(let items):
-                folderItems = items
-            case .failure(let error):
-                folderItems = []
-                previewError = error.localizedDescription
-            }
+            preview = (request, items, nil)
+        } catch {
+            guard !Task.isCancelled else { return }
+            preview = (request, [], error.localizedDescription)
         }
     }
 
@@ -770,6 +727,10 @@ struct ResourcePreviewView: View {
                 fallbackPath: resource.lastResolvedPath,
                 statusRaw: resource.statusRaw
             )
+            guard item.url.deletingLastPathComponent().standardizedFileURL.path == resolved.url.standardizedFileURL.path else {
+                onStatus("The folder changed. Refresh its contents and try again.")
+                return
+            }
             try bookmarkService.access(resolved.url) {
                 if item.isDirectory {
                     try FinderService().open(item.url)
@@ -875,6 +836,7 @@ private struct QuickLookPreview: NSViewRepresentable {
     static func dismantleNSView(_ nsView: QuickLookPreviewContainerView, coordinator: Coordinator) {
         if let previewView = nsView.previewView {
             coordinator.stop(in: previewView)
+            previewView.close()
         }
     }
 
@@ -886,7 +848,8 @@ private struct QuickLookPreview: NSViewRepresentable {
             self.previewView = previewView
             super.init(frame: frameRect)
             if let previewView {
-                previewView.autostarts = true
+                previewView.shouldCloseWithWindow = false
+                previewView.autostarts = false
                 previewView.translatesAutoresizingMaskIntoConstraints = false
                 addSubview(previewView)
                 NSLayoutConstraint.activate([
@@ -932,12 +895,8 @@ private struct QuickLookPreview: NSViewRepresentable {
         func update(bookmarkData: Data?, fallbackPath: String, statusRaw: String, onUnavailable: @escaping (String) -> Void, in previewView: QLPreviewView) {
             didReportPreviewUnavailable = false
             let resource = ActiveResource(bookmarkData: bookmarkData, fallbackPath: fallbackPath, statusRaw: statusRaw)
-            guard activeResource != resource else {
-                if let activeURL {
-                    previewView.previewItem = activeURL as NSURL
-                }
-                return
-            }
+            // SwiftUI updates for pinning or inspector edits must not restart the preview.
+            guard activeResource != resource else { return }
 
             stop(in: previewView)
             do {
@@ -971,7 +930,10 @@ private struct QuickLookPreview: NSViewRepresentable {
         func reportPreviewUnavailable(onUnavailable: @escaping (String) -> Void) {
             guard !didReportPreviewUnavailable else { return }
             didReportPreviewUnavailable = true
-            onUnavailable("Quick Look preview is unavailable.")
+            Task { @MainActor [weak self] in
+                guard self?.didReportPreviewUnavailable == true else { return }
+                onUnavailable("Quick Look preview is unavailable.")
+            }
         }
 
         func stop(in previewView: QLPreviewView) {
@@ -990,28 +952,27 @@ private enum ResourceListLayout {
     static let compactWidthThreshold: CGFloat = 900
     static let nameMinWidth: CGFloat = 180
     static let nameMaxWidth: CGFloat = 240
-    static let statusWidth: CGFloat = 84
-    static let workspacesWidth: CGFloat = 160
-    static let actionsWidth: CGFloat = 142
+    static let statusWidth: CGFloat = 106
+    static let workspacesWidth: CGFloat = 166
+    static let actionsWidth: CGFloat = 156
 }
 
 private struct ResourceListHeader: View {
-    let compact: Bool
+    let showsWorkspaces: Bool
 
     var body: some View {
         HStack(spacing: 10) {
             Text("Name")
-                .frame(minWidth: compact ? nil : ResourceListLayout.nameMinWidth,
-                       maxWidth: compact ? .infinity : ResourceListLayout.nameMaxWidth,
-                       alignment: .leading)
-            if !compact {
-                Text("Status")
-                    .frame(width: ResourceListLayout.statusWidth, alignment: .leading)
+                .frame(minWidth: ResourceListLayout.nameMinWidth,
+                       maxWidth: ResourceListLayout.nameMaxWidth, alignment: .leading)
+            Text("Status")
+                .frame(width: ResourceListLayout.statusWidth, alignment: .leading)
+            if showsWorkspaces {
                 Text("Workspaces")
                     .frame(width: ResourceListLayout.workspacesWidth, alignment: .leading)
-                Text("Path")
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            Text("Path")
+                .frame(maxWidth: .infinity, alignment: .leading)
             Text("Actions")
                 .frame(width: ResourceListLayout.actionsWidth, alignment: .leading)
         }
@@ -1028,6 +989,7 @@ private struct ResourceRowView: View {
     let resource: ResourcePinModel
     let workspaceUsage: [ResourceWorkspaceUsage]
     let compact: Bool
+    let showsWorkspaces: Bool
     let onOpen: () -> Void
     let onReveal: () -> Void
     let onCopy: () -> Void
@@ -1041,25 +1003,23 @@ private struct ResourceRowView: View {
     let onRemove: () -> Void
     let onSelectWorkspace: ((String) -> Void)?
 
+    private var access: ResourceAccessPresentation {
+        ResourceAccessPresentation(status: resource.status, hasBookmark: resource.securityScopedBookmarkData != nil)
+    }
+
     var body: some View {
         Group {
             if compact {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 10) {
-                        resourceName
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 8) {
+                        resourceName.frame(maxWidth: .infinity, alignment: .leading)
                         actionBar
                     }
                     resourcePath
-                    if resource.status != .available || !workspaceUsage.isEmpty {
+                    if access.requiresReconnect || !workspaceUsage.isEmpty {
                         HStack(spacing: 8) {
-                            if resource.status != .available {
-                                resourceStatus.fixedSize()
-                            }
+                            if access.requiresReconnect { resourceStatus.fixedSize() }
                             if !workspaceUsage.isEmpty {
-                                Text("Used in")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
                                 workspaceLinks
                             }
                         }
@@ -1072,8 +1032,9 @@ private struct ResourceRowView: View {
                                maxWidth: ResourceListLayout.nameMaxWidth, alignment: .leading)
                     resourceStatus
                         .frame(width: ResourceListLayout.statusWidth, alignment: .leading)
-                    workspaceLinks
-                        .frame(width: ResourceListLayout.workspacesWidth, alignment: .leading)
+                    if showsWorkspaces {
+                        workspaceLinks.frame(width: ResourceListLayout.workspacesWidth, alignment: .leading)
+                    }
                     resourcePath
                     actionBar
                 }
@@ -1084,6 +1045,7 @@ private struct ResourceRowView: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
         .simultaneousGesture(TapGesture(count: 2).onEnded { _ in
+            guard !access.requiresReconnect else { return }
             perform(ResourceRowGestureActionPolicy.doubleClickActionID)
         })
         .contextMenu {
@@ -1098,6 +1060,7 @@ private struct ResourceRowView: View {
                         Button(action.id == .open && resource.targetType == .file ? "Show in Finder" : action.title) {
                             perform(action.id)
                         }
+                        .disabled(access.requiresReconnect && [.open, .reveal, .createAlias].contains(action.id))
                     }
                 }
             }
@@ -1113,7 +1076,8 @@ private struct ResourceRowView: View {
                 .accessibilityHidden(true)
             Text(resource.displayName)
                 .font(.callout.weight(.medium))
-                .lineLimit(1)
+                .lineLimit(compact ? 2 : 1)
+                .truncationMode(.middle)
                 .help(resource.displayName)
         }
         .accessibilityElement(children: .ignore)
@@ -1121,11 +1085,15 @@ private struct ResourceRowView: View {
     }
 
     private var resourceStatus: some View {
-        Text(resource.statusRaw)
-            .font(.caption)
-            .foregroundStyle(resource.status == .available ? Color.secondary : Color.red)
-            .lineLimit(1)
-            .accessibilityLabel("Status: \(resource.statusRaw)")
+        HStack(spacing: 4) {
+            if access.requiresReconnect { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+            Text(access.label)
+        }
+        .font(.caption)
+        .foregroundStyle(access.requiresReconnect ? Color.primary : Color.secondary)
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Status: \(access.label)")
     }
 
     private var workspaceLinks: some View {
@@ -1146,10 +1114,12 @@ private struct ResourceRowView: View {
     private var actionBar: some View {
         HStack(spacing: 5) {
             ForEach(ResourceRowActionPresentationPolicy.primaryActions(isPinned: resource.isPinned)) { action in
-                if action.id == .open {
-                    Button {
-                        perform(action.id)
-                    } label: {
+                if action.id == .open && access.requiresReconnect {
+                    Button("Reconnect…", action: onReauthorize)
+                        .help("Reconnect \(resource.displayName)")
+                        .accessibilityLabel("Reconnect \(resource.displayName)")
+                } else if action.id == .open {
+                    Button { perform(action.id) } label: {
                         Label(resource.targetType == .folder ? "Open" : "Show", systemImage: action.systemImage ?? "arrow.up.forward.app")
                     }
                     .help(resource.targetType == .folder ? "Open folder in Finder" : "Show file in Finder")
@@ -1172,6 +1142,7 @@ private struct ResourceRowView: View {
                             Button(action.title) {
                                 perform(action.id)
                             }
+                            .disabled(access.requiresReconnect && [.reveal, .createAlias].contains(action.id))
                         }
                     }
                 }
@@ -1231,43 +1202,41 @@ private struct WorkspaceUsageColumn: View {
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            HStack(spacing: 0) {
-                let visibleUsage = Array(usage.prefix(2))
-                ForEach(Array(visibleUsage.enumerated()), id: \.element.id) { index, workspace in
-                    Button {
-                        onSelectWorkspace?(workspace.id)
-                    } label: {
-                        Text(workspace.title)
-                            .font(.caption2)
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(onSelectWorkspace == nil ? Color.secondary : Color.accentColor)
-                    .disabled(onSelectWorkspace == nil)
-                    .help("Open workspace: \(workspace.title)")
-
-                    if index < visibleUsage.count - 1 || usage.count > visibleUsage.count {
-                        Text("; ")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if usage.count > 2 {
-                    Menu("+\(usage.count - 2)") {
-                        ForEach(usage.dropFirst(2)) { workspace in
-                            Button(workspace.title) {
-                                onSelectWorkspace?(workspace.id)
-                            }
-                        }
-                    }
-                    .menuStyle(.borderlessButton)
-                    .padding(.leading, 2)
-                    .disabled(onSelectWorkspace == nil)
-                    .help("More workspaces")
-                }
+            ViewThatFits(in: .horizontal) {
+                links(visibleCount: 2).fixedSize()
+                links(visibleCount: 1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func links(visibleCount: Int) -> some View {
+        HStack(spacing: 8) {
+            ForEach(usage.prefix(visibleCount)) { workspace in
+                Button { onSelectWorkspace?(workspace.id) } label: {
+                    Text(workspace.title)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(onSelectWorkspace == nil ? Color.secondary : Color.accentColor)
+                .disabled(onSelectWorkspace == nil)
+                .help("Open workspace: \(workspace.title)")
+                .accessibilityLabel("Open workspace: \(workspace.title)")
+            }
+            if usage.count > visibleCount {
+                Menu("+\(usage.count - visibleCount)") {
+                    ForEach(usage.dropFirst(visibleCount)) { workspace in
+                        Button(workspace.title) { onSelectWorkspace?(workspace.id) }
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(onSelectWorkspace == nil)
+                .accessibilityLabel("\(usage.count - visibleCount) more workspaces")
+                .help("More workspaces")
+            }
         }
     }
 }
@@ -1424,7 +1393,7 @@ enum SnippetActionCardReadabilityPolicy {
     }
 
     nonisolated static func minimumHeight(compact: Bool, isExpanded: Bool) -> CGFloat {
-        guard compact else { return 96 }
+        guard compact else { return 64 }
         return isExpanded ? 176 : 128
     }
 }
@@ -1436,27 +1405,28 @@ enum SnippetListFilteringPolicy {
         workspaceId: String?,
         searchText: String
     ) -> [SnippetModel] {
-        let matching = snippets.filter { snippet in
-            guard SnippetLibraryFiltering.includes(recordScope: snippet.scopeRaw, recordWorkspaceId: snippet.workspaceId,
-                                                  scope: scope?.rawValue, workspaceId: workspaceId) else { return false }
-            guard !searchText.isEmpty else { return true }
-            return snippet.title.localizedCaseInsensitiveContains(searchText) ||
+        var byID: [String: SnippetModel] = [:]
+        var records: [SnippetLibraryRecord] = []
+        for snippet in snippets {
+            if scope == .workspace, let workspaceId {
+                guard snippet.isVisible(inWorkspace: workspaceId) else { continue }
+            } else if scope != nil {
+                guard snippet.scopeRaw == WorkbenchScope.global.rawValue else { continue }
+            }
+            guard searchText.isEmpty || snippet.title.localizedCaseInsensitiveContains(searchText) ||
                 snippet.body.localizedCaseInsensitiveContains(searchText) ||
-                snippet.details.localizedCaseInsensitiveContains(searchText)
+                snippet.details.localizedCaseInsensitiveContains(searchText) else { continue }
+            let id = snippet.id
+            byID[id] = snippet
+            records.append(SnippetLibraryRecord(id: id, scope: snippet.scopeRaw, workspaceId: snippet.workspaceId,
+                                                title: snippet.title, updatedAt: snippet.updatedAt))
         }
-        let snippetById = Dictionary(uniqueKeysWithValues: matching.map { ($0.id, $0) })
-        let records = matching.map {
-            SnippetLibraryRecord(id: $0.id, scope: $0.scopeRaw, workspaceId: $0.workspaceId, title: $0.title, updatedAt: $0.updatedAt)
-        }
-        return SnippetLibraryFiltering
-            .ordered(records)
-            .compactMap { snippetById[$0.id] }
+        return SnippetLibraryFiltering.ordered(records).compactMap { byID[$0.id] }
     }
 }
 
 struct SnippetLibraryView: View {
     @Environment(\.modelContext) private var modelContext
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let snippets: [SnippetModel]
     let resources: [ResourcePinModel]
     let scope: WorkbenchScope?
@@ -1472,7 +1442,6 @@ struct SnippetLibraryView: View {
     @State private var searchText = ""
     @State private var creatingSnippetKind: SnippetKind?
     @State private var pendingRun: CommandRunRequest?
-    @State private var expandedSnippetIDs: Set<String> = []
 
     private var filteredSnippets: [SnippetModel] {
         SnippetListFilteringPolicy.visible(snippets, scope: scope, workspaceId: workspaceId, searchText: searchText)
@@ -1481,10 +1450,7 @@ struct SnippetLibraryView: View {
     var body: some View {
         let visibleSnippets = filteredSnippets
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Snippets")
-                    .font(.headline)
-                Spacer()
+            LibrarySectionHeader(title: "Snippets", count: visibleSnippets.count, prompt: "Search snippets", query: $searchText) {
                 ForEach(SnippetCreationPresentationPolicy.creationActions) { action in
                     Button {
                         creatingSnippetKind = SnippetCreationPresentationPolicy.initialKind(for: action.id)
@@ -1494,33 +1460,9 @@ struct SnippetLibraryView: View {
                     .help(action.helpText)
                 }
             }
-            TextField("Search snippets", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("Search snippets")
-            ScrollView {
-                LazyVStack(spacing: 10) {
-                    if visibleSnippets.isEmpty {
-                        ResourceEmptyState(title: searchText.isEmpty ? "No snippets yet" : "No matching snippets")
-                            .frame(maxWidth: .infinity, minHeight: compactEmptyState ? 72 : 112)
-                    } else {
-                        ForEach(visibleSnippets) { snippet in
-                            SnippetActionCard(
-                                snippet: snippet,
-                                isExpanded: expandedSnippetIDs.contains(snippet.id),
-                                compact: false,
-                                onToggleExpanded: { toggleSnippet(snippet) },
-                                onCopy: { copy(snippet) },
-                                onEdit: { onEdit(snippet) },
-                                onDelete: { onDelete(snippet) },
-                                onInspect: { onInspect(.snippet(snippet.id)) },
-                                onOpenTerminal: snippet.kind == .command ? { openTerminal(snippet) } : nil,
-                                onRun: snippet.kind == .command ? { prepareRun(snippet) } : nil
-                            )
-                        }
-                    }
-                }
-                .padding(.vertical, 2)
-            }
+            SnippetRows(snippets: visibleSnippets, queryIsEmpty: searchText.isEmpty, compactEmptyState: compactEmptyState,
+                        onCopy: copy, onEdit: onEdit, onDelete: onDelete, onInspect: onInspect,
+                        prepareRun: prepareRun)
             .frame(minHeight: visibleSnippets.isEmpty && compactEmptyState ? min(listMinHeight, 112) : listMinHeight, maxHeight: listMaxHeight)
         }
         .sheet(item: $creatingSnippetKind) { kind in
@@ -1533,36 +1475,12 @@ struct SnippetLibraryView: View {
                 } catch {
                     modelContext.rollback()
                     onStatus(error.localizedDescription)
+                    throw error
                 }
             }
         }
-        .alert("Run command in Terminal?", isPresented: Binding(
-            get: { pendingRun != nil },
-            set: { if !$0 { pendingRun = nil } }
-        )) {
-            Button("Run", role: .destructive) {
-                if let pendingRun {
-                    run(pendingRun)
-                }
-                pendingRun = nil
-            }
-            Button("Cancel", role: .cancel) {
-                pendingRun = nil
-            }
-        } message: {
-            if let pendingRun {
-                Text("\(pendingRun.snippet.body)\n\nWorking directory: \(pendingRun.workingDirectory)")
-            }
-        }
-    }
-
-    private func toggleSnippet(_ snippet: SnippetModel) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-            if expandedSnippetIDs.contains(snippet.id) {
-                expandedSnippetIDs.remove(snippet.id)
-            } else {
-                expandedSnippetIDs.insert(snippet.id)
-            }
+        .sheet(item: $pendingRun) { request in
+            CommandReviewSheet(request: request) { run(request) }
         }
     }
 
@@ -1570,19 +1488,19 @@ struct SnippetLibraryView: View {
         clipboardService.copy(snippet.body)
         snippet.lastCopiedAt = .now
         snippet.updatedAt = .now
+        let context = snippet.modelContext
         do {
-            try modelContext.save()
+            try context?.save()
             onStatus("Copied \(snippet.kind.rawValue): \(snippet.title)")
         } catch {
-            modelContext.rollback()
+            context?.rollback()
             onStatus("Copied \(snippet.kind.rawValue), but could not update metadata. \(error.localizedDescription)")
         }
     }
 
     // Visible snippet actions are the only entry points to the ordinary macOS Terminal bridge.
-    private func openTerminal(_ snippet: SnippetModel) {
+    private func openTerminal(_ snippet: SnippetModel, directory: String) {
         do {
-            let directory = try resolvedWorkingDirectory(for: snippet)
             try TerminalService().prefill(command: snippet.body, workingDirectory: directory)
             snippet.lastUsedAt = .now
             do {
@@ -1597,21 +1515,48 @@ struct SnippetLibraryView: View {
         }
     }
 
-    private func prepareRun(_ snippet: SnippetModel) {
+    private func prepareRun(_ snippet: SnippetModel, action: CommandRunRequest.Action) {
+        guard snippet.kindRaw == SnippetKind.command.rawValue else { return }
+        guard !snippet.body.utf8.contains(0), !snippet.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            onStatus("Enter a nonempty command without null characters before opening Terminal.")
+            return
+        }
         do {
-            let request = CommandRunRequest(snippet: snippet, workingDirectory: try resolvedWorkingDirectory(for: snippet))
-            if CommandRunConfirmationPolicy.shouldConfirm(kind: snippet.kindRaw, requiresConfirmation: snippet.requiresConfirmation) {
-                pendingRun = request
-            } else {
-                run(request)
+            let request = CommandRunRequest(snippet: snippet,
+                                            workingDirectory: try resolvedWorkingDirectory(for: snippet),
+                                            action: action)
+            guard action == .prefill || CommandRunConfirmationPolicy.shouldConfirm(
+                kind: snippet.kindRaw, requiresConfirmation: snippet.requiresConfirmation
+            ) else {
+                onStatus("Unable to review this command.")
+                return
             }
+            pendingRun = request
         } catch {
             onStatus("Could not resolve working directory. \(error.localizedDescription)")
         }
     }
 
     private func run(_ request: CommandRunRequest) {
-        let snippet = request.snippet
+        guard let snippet = snippets.first(where: { !$0.isDeleted && $0.id == request.snippetID }),
+              request.matches(snippet, directory: request.workingDirectory) else {
+            onStatus("The command changed. Review it again before continuing.")
+            return
+        }
+        do {
+            let current = try resolvedWorkingDirectory(for: snippet)
+            guard request.matches(snippet, directory: current) else {
+                onStatus("The working folder changed. Review the command again.")
+                return
+            }
+        } catch {
+            onStatus("Could not resolve working directory. \(error.localizedDescription)")
+            return
+        }
+        if request.action == .prefill {
+            openTerminal(snippet, directory: request.workingDirectory)
+            return
+        }
         do {
             try TerminalService().run(command: snippet.body, workingDirectory: request.workingDirectory)
             snippet.lastUsedAt = .now
@@ -1656,28 +1601,12 @@ struct SnippetLibraryView: View {
     }
 
     private func resolvedWorkingDirectory(for snippet: SnippetModel) throws -> String {
-        guard !CommandWorkingDirectoryPolicy.allowsHomeFallback(workingDirectoryRef: snippet.workingDirectoryRef) else {
+        guard let scope = WorkbenchScope(rawValue: snippet.scopeRaw) else {
+            throw WorkbenchError.invalidWorkingDirectory("The command’s workspace is unavailable.")
+        }
+        let policy = CommandDirectoryPolicy(scope: scope, workspaceID: snippet.workspaceId)
+        guard let resource = try policy.folder(for: snippet.workingDirectoryRef, in: resources) else {
             return FileManager.default.homeDirectoryForCurrentUser.path
-        }
-        guard let ref = snippet.workingDirectoryRef,
-              let resource = resources.first(where: { $0.id == ref }) else {
-            throw WorkbenchError.invalidWorkingDirectory("Configured working directory is missing. Choose a folder or clear the working directory.")
-        }
-        let records = resources.map {
-            ResourceLibraryRecord(
-                id: $0.id,
-                targetType: $0.targetTypeRaw,
-                title: $0.title,
-                originalName: $0.originalName,
-                customName: $0.customName,
-                displayPath: $0.displayPath,
-                isPinned: $0.isPinned,
-                scope: $0.scopeRaw,
-                workspaceId: $0.workspaceId
-            )
-        }
-        guard SnippetWorkingDirectoryOptions.validSelection(ref, in: records) != nil else {
-            throw WorkbenchError.invalidWorkingDirectory("Configured working directory is not an available folder. Choose a folder or clear the working directory.")
         }
 
         let bookmarkService = BookmarkService()
@@ -1693,18 +1622,53 @@ struct SnippetLibraryView: View {
             }
         }
 
-        resource.lastResolvedPath = resolved.url.path
-        resource.displayPath = resolved.url.path
-        resource.status = .available
-        resource.updatedAt = .now
-        try modelContext.save()
         return resolved.url.path
     }
 }
 
-private struct CommandRunRequest {
-    let snippet: SnippetModel
-    let workingDirectory: String
+/// Expanding a card should not re-filter and sort the entire library.
+private struct SnippetRows: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let snippets: [SnippetModel]
+    let queryIsEmpty: Bool
+    let compactEmptyState: Bool
+    let onCopy: (SnippetModel) -> Void
+    let onEdit: (SnippetModel) -> Void
+    let onDelete: (SnippetModel) -> Void
+    let onInspect: (InspectorSelection) -> Void
+    let prepareRun: (SnippetModel, CommandRunRequest.Action) -> Void
+    @State private var expanded = Set<String>()
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 8) {
+                if snippets.isEmpty {
+                    ResourceEmptyState(title: queryIsEmpty ? "No snippets yet" : "No matching snippets")
+                        .frame(maxWidth: .infinity, minHeight: compactEmptyState ? 72 : 112)
+                } else {
+                    ForEach(snippets) { snippet in
+                        SnippetActionCard(
+                            snippet: snippet, isExpanded: expanded.contains(snippet.id),
+                            onToggleExpanded: { toggle(snippet.id) },
+                            onCopy: { onCopy(snippet) },
+                            onEdit: { onEdit(snippet) },
+                            onDelete: { onDelete(snippet) },
+                            onInspect: { onInspect(.snippet(snippet.id)) },
+                            onOpenTerminal: snippet.kind == .command ? { prepareRun(snippet, .prefill) } : nil,
+                            onRun: snippet.kind == .command ? { prepareRun(snippet, .run) } : nil
+                        )
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func toggle(_ id: String) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+            if !expanded.insert(id).inserted { expanded.remove(id) }
+        }
+    }
 }
 
 struct SnippetActionCard: View {
@@ -1722,67 +1686,33 @@ struct SnippetActionCard: View {
     @StateObject private var feedback = TransientFeedbackController()
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            VStack(alignment: .leading, spacing: compact ? 8 : 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: snippet.kind == .prompt ? "text.quote" : "terminal")
-                        .font(.title3)
-                        .frame(width: 24)
-                        .foregroundStyle(snippet.kind == .prompt ? Color.secondary : Color.accentColor)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(snippet.title)
-                            .font(.headline)
-                            .lineLimit(SnippetActionCardReadabilityPolicy.titleLineLimit(compact: compact))
-                            .minimumScaleFactor(0.8)
-                        Text(snippetSubtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(SnippetActionCardReadabilityPolicy.subtitleLineLimit(compact: compact))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if !compact {
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            ViewThatFits(in: .horizontal) {
+                if !compact {
+                    HStack(alignment: .top, spacing: 10) {
+                        snippetHeading.frame(minWidth: 218, maxWidth: .infinity, alignment: .leading)
                         actionBar
                     }
                 }
-
-                if compact {
-                    HStack {
-                        Spacer(minLength: 0)
-                        actionBar
-                    }
-                }
-
-                if isExpanded {
-                    expandedContent
+                VStack(alignment: .leading, spacing: 8) {
+                    snippetHeading
+                    actionBar.frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
-            .padding(12)
-            .frame(
-                maxWidth: .infinity,
-                minHeight: SnippetActionCardReadabilityPolicy.minimumHeight(compact: compact, isExpanded: isExpanded),
-                alignment: .topLeading
-            )
-            .background(.thinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
-            .simultaneousGesture(TapGesture(count: 2).onEnded {
-                performExpansionGestureAction(SnippetExpansionPresentationPolicy.doubleClickActionID)
-            })
-
-            if let message = feedback.message {
-                Text(message)
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.92))
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
-                    .padding(.top, 38)
-                    .padding(.trailing, 8)
-                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale))
-            }
+            if isExpanded { expandedContent }
         }
+        .padding(12)
+        .frame(
+            maxWidth: .infinity,
+            minHeight: SnippetActionCardReadabilityPolicy.minimumHeight(compact: compact, isExpanded: isExpanded),
+            alignment: .topLeading
+        )
+        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false))
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            performExpansionGestureAction(SnippetExpansionPresentationPolicy.doubleClickActionID)
+        })
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: feedback.message)
         .onDisappear { feedback.cancel() }
         .contextMenu {
@@ -1805,6 +1735,27 @@ struct SnippetActionCard: View {
             if let onRun {
                 Button("Run Command", action: onRun)
             }
+        }
+    }
+
+    private var snippetHeading: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: snippet.kind == .prompt ? "text.quote" : "terminal")
+                .font(.title3)
+                .frame(width: 24)
+                .foregroundStyle(snippet.kind == .prompt ? Color.secondary : Color.accentColor)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(snippet.title)
+                    .font(.headline)
+                    .lineLimit(SnippetActionCardReadabilityPolicy.titleLineLimit(compact: compact))
+                    .help(snippet.title)
+                Text(snippetSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(SnippetActionCardReadabilityPolicy.subtitleLineLimit(compact: compact))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1840,10 +1791,11 @@ struct SnippetActionCard: View {
             Button {
                 performSnippetManagementAction(.copy)
             } label: {
-                Label("Copy", systemImage: "doc.on.doc")
+                Label(feedback.message ?? "Copy", systemImage: feedback.message == nil ? "doc.on.doc" : "checkmark")
+                    .frame(minWidth: 60)
             }
             .help("Copy snippet")
-            .accessibilityLabel("Copy \(snippet.title)")
+            .accessibilityLabel("\(feedback.message ?? "Copy") \(snippet.title)")
         }
     }
 
@@ -1901,7 +1853,7 @@ struct SnippetActionCard: View {
 
     private var snippetSubtitle: String {
         let kind = snippet.kind.rawValue.capitalized
-        if snippet.details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if isExpanded || snippet.details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return kind
         }
         return "\(kind) · \(snippet.details)"
@@ -1963,7 +1915,7 @@ struct SnippetEditor: View {
     let scope: WorkbenchScope
     let workspaceId: String?
     let resources: [ResourcePinModel]
-    let onSave: (SnippetEditorDraft) -> Void
+    let onSave: (SnippetEditorDraft) throws -> Void
 
     @State private var title = ""
     @State private var kind: SnippetKind = .prompt
@@ -1971,6 +1923,12 @@ struct SnippetEditor: View {
     @State private var details = ""
     @State private var tags = ""
     @State private var workingDirectoryRef: String?
+    @State private var saveError: String?
+    @FocusState private var titleFocused: Bool
+
+    private var directoryPolicy: CommandDirectoryPolicy {
+        CommandDirectoryPolicy(scope: scope, workspaceID: workspaceId)
+    }
 
     init(
         snippet: SnippetModel? = nil,
@@ -1978,7 +1936,7 @@ struct SnippetEditor: View {
         scope: WorkbenchScope,
         workspaceId: String?,
         resources: [ResourcePinModel],
-        onSave: @escaping (SnippetEditorDraft) -> Void
+        onSave: @escaping (SnippetEditorDraft) throws -> Void
     ) {
         self.snippet = snippet
         self.scope = scope
@@ -1990,7 +1948,8 @@ struct SnippetEditor: View {
         _snippetBody = State(initialValue: snippet?.body ?? "")
         _details = State(initialValue: snippet?.details ?? "")
         _tags = State(initialValue: snippet?.tags.joined(separator: ", ") ?? "")
-        _workingDirectoryRef = State(initialValue: snippet?.workingDirectoryRef)
+        let ref = snippet?.workingDirectoryRef
+        _workingDirectoryRef = State(initialValue: CommandWorkingDirectoryPolicy.allowsHomeFallback(workingDirectoryRef: ref) ? nil : ref)
     }
 
     var body: some View {
@@ -1999,6 +1958,7 @@ struct SnippetEditor: View {
                 .font(.title2.bold())
             LabeledContent("Title") {
                 TextField("Title", text: $title)
+                    .focused($titleFocused)
                     .accessibilityLabel("Snippet title")
             }
             Picker("Kind", selection: $kind) {
@@ -2013,46 +1973,41 @@ struct SnippetEditor: View {
             }
             LabeledContent("Description") {
                 TextField("Optional", text: $details, axis: .vertical)
+                    .lineLimit(1...3)
                     .accessibilityLabel("Snippet description")
             }
             Text("Content").font(.callout.weight(.medium))
             TextEditor(text: $snippetBody)
-                .font(.system(.body, design: .monospaced))
-                .frame(minHeight: 160)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                .font(.system(.body, design: kind == .command ? .monospaced : .default))
+                .autocorrectionDisabled(kind == .command)
+                .padding(6)
+                .background(.background, in: RoundedRectangle(cornerRadius: 6))
+                .frame(minHeight: 132)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary).allowsHitTesting(false))
                 .accessibilityLabel("Snippet content")
             if kind == .command {
+                CommandDirectoryPicker(resources: resources, policy: directoryPolicy, selection: $workingDirectoryRef)
                 commandSafetyNotice
-                workingDirectoryPicker
             }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    let savedWorkingDirectoryRef = SnippetWorkingDirectoryOptions.validSelection(
-                        workingDirectoryRef,
-                        in: workingDirectoryRecords
-                    )
-                    let draft = SnippetEditorDraft(
-                        title: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Snippet" : title.trimmingCharacters(in: .whitespacesAndNewlines),
-                        kind: kind,
-                        body: snippetBody,
-                        details: details,
-                        tags: tags.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
-                        scope: scope,
-                        workspaceId: workspaceId,
-                        requiresConfirmation: kind == .command,
-                        workingDirectoryRef: kind == .command ? savedWorkingDirectoryRef : nil
-                    )
-                    onSave(draft)
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
             }
         }
-        .padding()
-        .frame(width: 560, height: 590)
+        .padding(20)
+        .frame(minWidth: 460, idealWidth: 560, minHeight: 490, idealHeight: 590)
+        .onAppear { if snippet == nil { titleFocused = true } }
+        .alert("Couldn’t save snippet", isPresented: Binding(
+            get: { saveError != nil },
+            set: { if !$0 { saveError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(saveError ?? "")
+        }
     }
 
     private var commandSafetyNotice: some View {
@@ -2066,69 +2021,20 @@ struct SnippetEditor: View {
         }
     }
 
-    private var workingDirectoryPicker: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Picker("Working Directory", selection: workingDirectorySelection) {
-                Text("Home Folder").tag("")
-                ForEach(workingDirectoryOptions) { resource in
-                    Text(resource.displayName).tag(resource.id)
-                }
-            }
-            if let selectedWorkingDirectoryPath {
-                Text(selectedWorkingDirectoryPath)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-        }
-    }
-
-    private var workingDirectorySelection: Binding<String> {
-        Binding(
-            get: {
-                SnippetWorkingDirectoryOptions.validSelection(
-                    workingDirectoryRef,
-                    in: workingDirectoryRecords
-                ) ?? ""
-            },
-            set: { newValue in
-                workingDirectoryRef = newValue.isEmpty ? nil : newValue
-            }
-        )
-    }
-
-    private var selectedWorkingDirectoryPath: String? {
-        guard let id = SnippetWorkingDirectoryOptions.validSelection(workingDirectoryRef, in: workingDirectoryRecords),
-              let resource = resources.first(where: { $0.id == id }) else {
-            return nil
-        }
-        return resource.displayPath
-    }
-
-    private var workingDirectoryOptions: [ResourcePinModel] {
-        let resourceById = Dictionary(uniqueKeysWithValues: resources.map { ($0.id, $0) })
-        return SnippetWorkingDirectoryOptions.folders(in: workingDirectoryRecords)
-            .compactMap { resourceById[$0.id] }
-    }
-
-    private var workingDirectoryRecords: [ResourceLibraryRecord] {
-        resources.map { resource in
-            ResourceLibraryRecord(
-                id: resource.id,
-                targetType: resource.targetTypeRaw,
-                title: resource.title,
-                originalName: resource.originalName,
-                customName: resource.customName,
-                displayPath: resource.displayPath,
-                lastResolvedPath: resource.lastResolvedPath,
-                isPinned: resource.isPinned,
-                updatedAt: resource.updatedAt,
-                sortIndex: resource.sortIndex,
-                scope: resource.scopeRaw,
-                workspaceId: resource.workspaceId
+    private func save() {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let folder = kind == .command ? try directoryPolicy.folder(for: workingDirectoryRef, in: resources) : nil
+            let draft = SnippetEditorDraft(
+                title: name.isEmpty ? "Untitled Snippet" : name, kind: kind, body: snippetBody, details: details,
+                tags: tags.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+                scope: scope, workspaceId: workspaceId, requiresConfirmation: kind == .command,
+                workingDirectoryRef: folder?.id
             )
+            try onSave(draft)
+            dismiss()
+        } catch {
+            saveError = error.localizedDescription
         }
     }
 }

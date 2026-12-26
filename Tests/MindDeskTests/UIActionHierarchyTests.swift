@@ -2,6 +2,18 @@ import XCTest
 @testable import MindDesk
 
 final class UIActionHierarchyTests: XCTestCase {
+    func testUnavailableResourcesOfferRecoveryRatherThanAnUnusableOpenAction() {
+        for status in ResourceStatus.allCases {
+            for hasBookmark in [true, false] {
+                let presentation = ResourceAccessPresentation(status: status, hasBookmark: hasBookmark)
+                XCTAssertEqual(presentation.requiresReconnect, status != .available || !hasBookmark)
+                XCTAssertFalse(presentation.label.isEmpty)
+                XCTAssertFalse(presentation.label.contains("Authorization"))
+                XCTAssertFalse(presentation.label.contains("Volume"))
+            }
+        }
+    }
+
     func testResourceActionsKeepFrequentControlsVisibleAndEverythingElseInMenu() {
         for isPinned in [false, true] {
             let primary = ResourceRowActionPresentationPolicy.primaryActions(isPinned: isPinned)

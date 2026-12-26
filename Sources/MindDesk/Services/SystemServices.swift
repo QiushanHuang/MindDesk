@@ -113,6 +113,7 @@ struct FolderPreviewService {
     }
 
     func contents(bookmarkData: Data?, fallbackPath: String, statusRaw: String, limit: Int = 200) throws -> [FolderPreviewItem] {
+        try Task.checkCancellation()
         let resolved = try bookmarkService.resolveAuthorizedBookmark(bookmarkData, fallbackPath: fallbackPath, statusRaw: statusRaw)
         let folderURL = resolved.url
         let boundedLimit = max(0, limit)
@@ -120,6 +121,7 @@ struct FolderPreviewService {
         guard boundedLimit > 0 else { return [] }
 
         return try bookmarkService.access(folderURL) {
+            try Task.checkCancellation()
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
                 throw WorkbenchError.missingPath(folderURL.path)
@@ -133,6 +135,7 @@ struct FolderPreviewService {
             }
             var items: [FolderPreviewItem] = []
             while let url = enumerator.nextObject() as? URL {
+                try Task.checkCancellation()
                 enumerator.skipDescendants()
                 let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
                 let isDirectory = values?.isDirectory ?? false
@@ -148,9 +151,12 @@ struct FolderPreviewService {
                     break
                 }
             }
+            try Task.checkCancellation()
             let records = items.map { FolderPreviewItemRecord(id: $0.id, name: $0.name, isDirectory: $0.isDirectory) }
             let itemById = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-            return FolderPreviewOrdering.ordered(records)
+            let ordered = FolderPreviewOrdering.ordered(records)
+            try Task.checkCancellation()
+            return ordered
                 .prefix(boundedLimit)
                 .compactMap { itemById[$0.id] }
         }
@@ -548,6 +554,7 @@ struct ImportExportService: Sendable {
     }
 
     func decodeManifest(from url: URL) throws -> ExportManifest {
+        try Task.checkCancellation()
         let metadata: ManifestURLMetadata
         do {
             metadata = try manifestURLRead.metadataSize(url)
@@ -569,7 +576,10 @@ struct ImportExportService: Sendable {
         }
         let data: Data
         do {
+            try Task.checkCancellation()
             data = try manifestURLRead.cappedRead(url, metadata, maximumReadBytes)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let failure as ManifestURLReadFailure {
             throw Self.manifestURLReadError(for: failure)
         } catch {
@@ -578,6 +588,7 @@ struct ImportExportService: Sendable {
         guard data.count <= ManifestImportLimits.maximumManifestBytes else {
             throw Self.manifestURLReadError(for: .oversized)
         }
+        try Task.checkCancellation()
         return try decodeManifest(from: data)
     }
 
@@ -586,6 +597,7 @@ struct ImportExportService: Sendable {
             throw Self.manifestImportSizeError()
         }
         let classification = MindDeskJSONDocumentClassifier.classify(data)
+        try Task.checkCancellation()
         switch classification.kind {
         case .interchangePackage, .proposalEnvelope, .validationReport:
             do {
@@ -680,6 +692,7 @@ struct ImportExportService: Sendable {
         data.reserveCapacity(min(Int(openedMetadata.st_size), maximumReadBytes))
         var buffer = [UInt8](repeating: 0, count: min(64 * 1024, maximumReadBytes))
         while data.count < maximumReadBytes {
+            try Task.checkCancellation()
             let requestedBytes = min(buffer.count, maximumReadBytes - data.count)
             let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
                 Darwin.read(descriptor, rawBuffer.baseAddress, requestedBytes)

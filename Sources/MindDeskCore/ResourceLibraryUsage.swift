@@ -41,8 +41,10 @@ public enum GlobalResourceLibrary {
         workspaceFilterId: String? = nil
     ) -> [GlobalResourceLibraryRecord] {
         let workspaceTitleById = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0.title) })
-        let canvasWorkspaceIDsByResourceID = Dictionary(grouping: canvasUsages, by: \.resourceId)
-            .mapValues { Set($0.map(\.workspaceId)) }
+        var canvasWorkspaceIDsByResourceID = [String: Set<String>]()
+        for usage in canvasUsages where workspaceTitleById[usage.workspaceId] != nil {
+            canvasWorkspaceIDsByResourceID[usage.resourceId, default: []].insert(usage.workspaceId)
+        }
         let grouped = Dictionary(grouping: resources, by: resourceKey)
 
         let records = grouped.values.compactMap { group -> GlobalResourceLibraryRecord? in
@@ -54,7 +56,7 @@ public enum GlobalResourceLibrary {
             if let workspaceFilterId, !workspaceIDs.contains(workspaceFilterId) {
                 return nil
             }
-            guard let resource = canonicalResource(in: group) else { return nil }
+            guard let resource = canonicalResource(in: group, filter: workspaceFilterId) else { return nil }
             let workspaceTitles = workspaceIDs.map { workspaceTitleById[$0] ?? $0 }
             return GlobalResourceLibraryRecord(resource: resource, workspaceIDs: workspaceIDs, workspaceTitles: workspaceTitles)
         }
@@ -64,9 +66,11 @@ public enum GlobalResourceLibrary {
         return orderedResources.compactMap { recordByResourceId[$0.id] }
     }
 
-    private static func canonicalResource(in group: [ResourceLibraryRecord]) -> ResourceLibraryRecord? {
+    private static func canonicalResource(in group: [ResourceLibraryRecord], filter: String?) -> ResourceLibraryRecord? {
         let global = group.filter { $0.scope == "global" }
-        return ResourceLibraryFiltering.ordered(global.isEmpty ? group : global).first
+        if !global.isEmpty { return ResourceLibraryFiltering.ordered(global).first }
+        let candidates = group.filter { $0.scope == "workspace" && (filter == nil || filter == $0.workspaceId) }
+        return ResourceLibraryFiltering.ordered(candidates).first
     }
 
     private static func orderedWorkspaceIDs(
@@ -78,10 +82,10 @@ public enum GlobalResourceLibrary {
             guard resource.scope == "workspace" else { return nil }
             return resource.workspaceId
         }
-        let canvasIDs = group.flatMap { resource in
-            Array(canvasWorkspaceIDsByResourceID[resource.id, default: []])
+        var ids = Set(directIDs)
+        for resource in group where resource.scope == "global" {
+            ids.formUnion(canvasWorkspaceIDsByResourceID[resource.id, default: []])
         }
-        let ids = Set(directIDs + canvasIDs)
         return ids.sorted {
             let lhsTitle = workspaceTitleById[$0] ?? $0
             let rhsTitle = workspaceTitleById[$1] ?? $1

@@ -4,8 +4,31 @@ import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct MainActorUndoContext: @unchecked Sendable {
+@MainActor
+private struct MainActorUndoContext {
     let context: ModelContext
+    let onStatus: (String) -> Void
+    let pairedCanvasID: String?
+
+    func canApply() -> Bool {
+        guard pairedCanvasID == nil || !context.hasChanges else {
+            onStatus("Finish saving other changes before undoing a paired canvas edit.")
+            return false
+        }
+        return true
+    }
+
+    func save() throws {
+        if let id = pairedCanvasID {
+            guard let canvas = try context.fetch(FetchDescriptor<CanvasModel>(
+                predicate: #Predicate { $0.id == id }
+            )).first, canvas.workweftBridgeState != nil else {
+                throw WorkweftBridgeError("The paired canvas is no longer available.")
+            }
+            try WorkweftBridgeService.validatePendingEdits(canvas, context: context)
+        }
+        try context.save()
+    }
 }
 
 private enum CanvasInteractionMode: String, CaseIterable, Identifiable {
@@ -36,6 +59,14 @@ private enum CanvasInteractionMode: String, CaseIterable, Identifiable {
         case .select: "1"
         case .connect: "2"
         case .boxSelect: "3"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .select: "Click a card to select it. Shift-click to add or remove cards."
+        case .connect: "Click the source card, then the target card."
+        case .boxSelect: "Drag across the canvas to select several cards."
         }
     }
 }
@@ -243,10 +274,13 @@ enum CanvasNodeTapSelectionPolicy {
         tappingNodeID nodeID: String,
         selectedNodeIDs: Set<String>,
         selectedEdgeIDs _: Set<String>,
-        connectionSourceNodeID _: String?
+        connectionSourceNodeID _: String?,
+        extendingSelection: Bool = false
     ) -> CanvasNodeTapSelectionResult {
         let nextSelectedNodeIDs: Set<String>
-        if selectedNodeIDs.contains(nodeID), selectedNodeIDs.count > 1 {
+        if extendingSelection {
+            nextSelectedNodeIDs = selectedNodeIDs.symmetricDifference([nodeID])
+        } else if selectedNodeIDs.contains(nodeID), selectedNodeIDs.count > 1 {
             nextSelectedNodeIDs = selectedNodeIDs.subtracting([nodeID])
         } else {
             nextSelectedNodeIDs = [nodeID]
@@ -346,6 +380,28 @@ struct CanvasViewportPersistenceCommit: Equatable {
 }
 
 enum CanvasViewportPersistencePolicy {
+    static func centeredZoom(
+        to target: Double, from current: Double, viewportX: Double, viewportY: Double, surface: CGSize,
+        zoomRange: ClosedRange<Double> = CanvasNodeMetrics.zoomMinimum...CanvasNodeMetrics.zoomMaximum
+    ) -> CanvasViewportPersistenceCommit? {
+        guard target.isFinite, current.isFinite, current > 0, viewportX.isFinite, viewportY.isFinite,
+              surface.width.isFinite, surface.height.isFinite,
+              surface.width > 0, surface.height > 0 else { return nil }
+        let zoom = CanvasZoomScale.clamped(target,
+            minimum: zoomRange.lowerBound, maximum: zoomRange.upperBound)
+        let center = CGPoint(x: surface.width / 2, y: surface.height / 2)
+        let anchor = CanvasViewportProjection.canvasPoint(
+            screenX: center.x, screenY: center.y, zoom: current,
+            viewportX: viewportX, viewportY: viewportY
+        )
+        let viewport = CanvasZoomScale.viewport(
+            keepingScreenX: center.x, screenY: center.y,
+            canvasX: anchor.x, canvasY: anchor.y, zoom: zoom
+        )
+        return commit(zoom: zoom, viewportX: viewport.x, viewportY: viewport.y,
+            minimumZoom: zoomRange.lowerBound, maximumZoom: zoomRange.upperBound)
+    }
+
     static func commit(
         zoom: Double,
         viewportX: Double,
@@ -503,6 +559,15 @@ enum CanvasLockedNodeMutationPolicy {
 
     static func canMutateNode(isLocked: Bool) -> Bool {
         !isLocked
+    }
+
+    static func applyColor(_ raw: String, to node: CanvasNodeModel) -> Bool {
+        guard !node.locked else { return false }
+        let normalized = CanvasNodeColorStyle(rawValue: raw)?.normalizedRawValue ?? ""
+        guard node.accentColorRaw != normalized else { return false }
+        node.accentColorRaw = normalized
+        node.updatedAt = .now
+        return true
     }
 
     static func canMutateSelection(
@@ -669,16 +734,16 @@ enum CanvasNoteCardEditingPolicy {
         objectType?.hasPrefix("workweft.") == true
     }
 
-    static func canRenameTitle(nodeType: CanvasNodeKind, objectType: String? = nil) -> Bool {
-        nodeType == .note && !isLinkedReference(objectType: objectType)
+    static func canRenameTitle(nodeType: CanvasNodeKind, objectType: String? = nil, isLocked: Bool = false) -> Bool {
+        !isLocked && nodeType == .note && !isLinkedReference(objectType: objectType)
     }
 
     static func shouldStartTitleEditing(nodeType: CanvasNodeKind, clickCount: Int, objectType: String? = nil) -> Bool {
         canRenameTitle(nodeType: nodeType, objectType: objectType) && clickCount == 2
     }
 
-    static func canEditBody(nodeType: CanvasNodeKind, rendersDetails: Bool, objectType: String? = nil) -> Bool {
-        nodeType == .note && rendersDetails && !isLinkedReference(objectType: objectType)
+    static func canEditBody(nodeType: CanvasNodeKind, rendersDetails: Bool, objectType: String? = nil, isLocked: Bool = false) -> Bool {
+        !isLocked && nodeType == .note && rendersDetails && !isLinkedReference(objectType: objectType)
     }
 }
 
@@ -710,7 +775,7 @@ enum CanvasResourceCardNotePolicy {
         resource: ResourcePinModel?,
         now: Date = .now
     ) -> Bool {
-        guard !CanvasNoteCardEditingPolicy.isLinkedReference(objectType: node.objectType) else { return false }
+        guard !node.locked, !CanvasNoteCardEditingPolicy.isLinkedReference(objectType: node.objectType) else { return false }
         var didChange = false
         if node.body != note {
             node.body = note
@@ -829,30 +894,8 @@ private struct CanvasNodeDragSnapshot {
     let rect: CanvasFrameRect
 }
 
-private struct CanvasNodeDragStart {
-    let x: Double
-    let y: Double
-    let parentNodeId: String?
-}
-
-private struct CanvasEdgeControlPointSnapshot {
-    let id: String
-    let x: Double
-    let y: Double
-}
-
 struct WorkspaceCanvasView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(CanvasScrollZoomDirectionSettingsDescriptor.preferenceKey) private var scrollZoomDirectionRaw = AppPreferenceDefaults.canvasScrollZoomDirection
-    @AppStorage(AppPreferenceKeys.canvasDefaultZoomPercent) private var canvasDefaultZoomPercent = AppPreferenceDefaults.canvasDefaultZoomPercent
-    @AppStorage(AppPreferenceKeys.workspaceCanvasTodoPanelDefaultOpen) private var todoPanelDefaultOpen = AppPreferenceDefaults.workspaceCanvasTodoPanelDefaultOpen
-    @AppStorage(AppPreferenceKeys.workspaceCanvasTodoDoneColumnDefaultOpen) private var todoDoneColumnDefaultOpen = AppPreferenceDefaults.workspaceCanvasTodoDoneColumnDefaultOpen
-    @AppStorage(AppPreferenceKeys.canvasConnectSingleShot) private var connectSingleShot = AppPreferenceDefaults.canvasConnectSingleShot
-    @AppStorage(AppPreferenceKeys.canvasAnimationFrameRate) private var canvasAnimationFrameRateRaw = AppPreferenceDefaults.canvasAnimationFrameRate
-    @AppStorage(AppPreferenceKeys.canvasZoomCommitCadence) private var canvasZoomCommitCadenceRaw = AppPreferenceDefaults.canvasZoomCommitCadence
-    @ObservedObject var workspaceWindowScopeController: WorkspaceWindowScopeController
-    @StateObject private var interactionFrameDriver = CanvasInteractionFrameDriver()
+    let workspaceWindowScopeController: WorkspaceWindowScopeController
     let canvasScope: WorkspaceCanvasScopeIdentity
     let nodeOwnershipReader: WorkspaceCanvasNodeOwnershipReader
     let canvas: CanvasModel
@@ -870,9 +913,73 @@ struct WorkspaceCanvasView: View {
     let onInspect: (InspectorSelection) -> Void
     let onOpenWorkspace: (String) -> Void
     private(set) var clipboardService: ClipboardService = ClipboardService()
+    @State private var worldDerivedCache = CanvasWorldDerivedCache()
+
+    var body: some View {
+        // Only observe committed model changes here. A camera or drag update
+        // must not reread every SwiftData field to validate an unchanged cache.
+        let workspaceID = canvas.workspaceId
+        let paired = canvas.workweftBridgeState != nil
+        let visibleSnippets = snippets.filter { $0.isVisible(inWorkspace: workspaceID) }
+        let worldState = worldDerivedCache.state(
+            nodes: nodes,
+            resources: allResources.filter { $0.isVisible(inWorkspace: workspaceID) },
+            snippets: visibleSnippets,
+            edges: edges, isPaired: paired
+        )
+        WorkspaceCanvasEditor(
+            workspaceWindowScopeController: workspaceWindowScopeController,
+            canvasScope: canvasScope, nodeOwnershipReader: nodeOwnershipReader,
+            canvas: canvas, isWorkweftBridge: paired,
+            resources: resources.filter { $0.isVisible(inWorkspace: workspaceID) },
+            workspaces: workspaces.filter { $0.id != workspaceID },
+            workspacesById: Dictionary(workspaces.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
+            snippets: visibleSnippets, todos: todos, todoGroups: todoGroups, nodes: nodes,
+            worldState: worldState, openTodoPanelRequest: openTodoPanelRequest,
+            onOpenTodoPanelRequestHandled: onOpenTodoPanelRequestHandled, onStatus: onStatus,
+            onInspect: onInspect, onOpenWorkspace: onOpenWorkspace, clipboardService: clipboardService
+        )
+    }
+}
+
+private struct WorkspaceCanvasEditor: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var windowAllowsFlow = false
+    @AppStorage(CanvasScrollZoomDirectionSettingsDescriptor.preferenceKey) private var scrollZoomDirectionRaw = AppPreferenceDefaults.canvasScrollZoomDirection
+    @AppStorage(AppPreferenceKeys.canvasDefaultZoomPercent) private var canvasDefaultZoomPercent = AppPreferenceDefaults.canvasDefaultZoomPercent
+    @AppStorage(AppPreferenceKeys.workspaceCanvasTodoPanelDefaultOpen) private var todoPanelDefaultOpen = AppPreferenceDefaults.workspaceCanvasTodoPanelDefaultOpen
+    @AppStorage(AppPreferenceKeys.workspaceCanvasTodoDoneColumnDefaultOpen) private var todoDoneColumnDefaultOpen = AppPreferenceDefaults.workspaceCanvasTodoDoneColumnDefaultOpen
+    @AppStorage(AppPreferenceKeys.canvasConnectSingleShot) private var connectSingleShot = AppPreferenceDefaults.canvasConnectSingleShot
+    @AppStorage(AppPreferenceKeys.canvasAnimationFrameRate) private var canvasAnimationFrameRateRaw = AppPreferenceDefaults.canvasAnimationFrameRate
+    @AppStorage(AppPreferenceKeys.canvasZoomCommitCadence) private var canvasZoomCommitCadenceRaw = AppPreferenceDefaults.canvasZoomCommitCadence
+    @ObservedObject var workspaceWindowScopeController: WorkspaceWindowScopeController
+    @StateObject private var interactionFrameDriver = CanvasInteractionFrameDriver()
+    let canvasScope: WorkspaceCanvasScopeIdentity
+    let nodeOwnershipReader: WorkspaceCanvasNodeOwnershipReader
+    let canvas: CanvasModel
+    let isWorkweftBridge: Bool
+    let resources: [ResourcePinModel]
+    let workspaces: [WorkspaceModel]
+    let workspacesById: [String: WorkspaceModel]
+    let snippets: [SnippetModel]
+    let todos: [WorkspaceTodoModel]
+    let todoGroups: [WorkspaceTodoGroupModel]
+    let nodes: [CanvasNodeModel]
+    let worldState: CanvasWorldDerivedState
+    let openTodoPanelRequest: WorkspaceTodoPanelOpenRequest?
+    let onOpenTodoPanelRequestHandled: (WorkspaceTodoPanelOpenRequest) -> Void
+    let onStatus: (String) -> Void
+    let onInspect: (InspectorSelection) -> Void
+    let onOpenWorkspace: (String) -> Void
+    let clipboardService: ClipboardService
 
     @State private var selectedNodeIDs: Set<String> = []
     @State private var organizationSelection: OrganizationSelection?
+    @State private var organizedTaskID: String?
+    @State private var pairedDraft: PairedCardDraft?
     @State private var isQuickNotePresented = false
     @State private var selectedEdgeIDs: Set<String> = []
     @State private var editingNodeIDs: Set<String> = []
@@ -890,6 +997,9 @@ struct WorkspaceCanvasView: View {
     @State private var zoomStart: Double?
     @State private var magnifyAnchor: CanvasEdgePoint?
     @State private var transientZoom: Double?
+    // This local fit belongs to the window, not the paired document. It is
+    // intentionally separate from gesture state that flushes on disappearance.
+    @State private var navigationViewport: CanvasViewportFitResult?
     @State private var isDropTarget = false
     @State private var suppressedTapNodeId: String?
     @State private var resizeStartSizes: [String: CGSize] = [:]
@@ -900,13 +1010,11 @@ struct WorkspaceCanvasView: View {
     @State private var isTodoDoneColumnOpen = false
     @State private var isTodoPanelInitialized = false
     @State private var handledOpenTodoPanelRequestID = 0
-    @State private var didAlignLeftRailScroll = false
     @State private var edgeControlDragStart: [String: CGPoint] = [:]
     @State private var transientEdgeControlPoints: [String: CGPoint] = [:]
     @State private var frameDragControlPointEdgeIDs: Set<String> = []
     @State private var frameDragControlPointSnapshotsByID: [String: CanvasEdgeControlPointSnapshot] = [:]
     @State private var canvasSurfaceSize: CGSize = .zero
-    @State private var worldDerivedCache = CanvasWorldDerivedCache()
     @State private var webCardDraft = ""
     @State private var pendingNodeTextCommitTasks: [String: Task<Void, Never>] = [:]
     @Environment(\.undoManager) private var undoManager
@@ -915,25 +1023,29 @@ struct WorkspaceCanvasView: View {
         CGFloat(effectiveZoom)
     }
 
+    private var baseZoom: Double { navigationViewport?.zoom ?? canvas.zoom }
+    private var baseViewportX: Double { navigationViewport?.viewportX ?? canvas.viewportX }
+    private var baseViewportY: Double { navigationViewport?.viewportY ?? canvas.viewportY }
+
     private var effectiveZoom: Double {
-        CanvasZoomScale.clamped(transientZoom ?? canvas.zoom, minimum: CanvasNodeMetrics.zoomMinimum, maximum: CanvasNodeMetrics.zoomMaximum)
+        CanvasZoomScale.clamped(transientZoom ?? baseZoom, minimum: editBounds.zoom.lowerBound, maximum: editBounds.zoom.upperBound)
     }
 
     private var zoomBaseline: Double {
         CanvasZoomBaseline.actualZoom(
             percent: canvasDefaultZoomPercent,
             standardBaseline: CanvasNodeMetrics.zoomBaseline,
-            minimum: CanvasNodeMetrics.zoomMinimum,
-            maximum: CanvasNodeMetrics.zoomMaximum
+            minimum: editBounds.zoom.lowerBound,
+            maximum: editBounds.zoom.upperBound
         )
     }
 
     private var effectiveViewportX: Double {
-        canvas.viewportX + Double(transientViewportOffset.width) + Double(transientZoomViewportOffset.width)
+        editBounds.position(baseViewportX + Double(transientViewportOffset.width) + Double(transientZoomViewportOffset.width))
     }
 
     private var effectiveViewportY: Double {
-        canvas.viewportY + Double(transientViewportOffset.height) + Double(transientZoomViewportOffset.height)
+        editBounds.position(baseViewportY + Double(transientViewportOffset.height) + Double(transientZoomViewportOffset.height))
     }
 
     // Geometry stays in model coordinates. Saving a camera gesture must not
@@ -957,10 +1069,16 @@ struct WorkspaceCanvasView: View {
         nodes
     }
 
-    private var isWorkweftBridge: Bool { canvas.workweftBridgeState != nil }
+    private var editBounds: CanvasEditingBounds { CanvasEditingBounds(paired: isWorkweftBridge) }
+
+    private var canvasUndoContext: MainActorUndoContext {
+        MainActorUndoContext(context: modelContext, onStatus: onStatus, pairedCanvasID: isWorkweftBridge ? canvas.id : nil)
+    }
 
     private var nodeObservationFingerprint: String {
-        WorkspaceCanvasNodeObservationFingerprint.make(
+        // Only a pending or issued deep link needs a byte-exact ownership proof.
+        guard workspaceWindowScopeController.activeCanvasNodeTarget != nil else { return "" }
+        return WorkspaceCanvasNodeObservationFingerprint.make(
             records: nodes.map {
                 WorkspaceCanvasNodeObservationRecord(
                     nodeID: $0.id,
@@ -979,41 +1097,29 @@ struct WorkspaceCanvasView: View {
     }
 
     private var workflowNodeById: [String: CanvasNodeModel] {
-        cachedRenderSnapshot.nodeById
+        worldState.snapshot.nodeById
     }
 
     private var resourcesById: [String: ResourcePinModel] {
-        cachedRenderSnapshot.resourcesById
+        worldState.snapshot.resourcesById
     }
 
     private var snippetsById: [String: SnippetModel] {
-        cachedRenderSnapshot.snippetsById
-    }
-
-    private var workspacesById: [String: WorkspaceModel] {
-        Dictionary(workspaces.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        worldState.snapshot.snippetsById
     }
 
     private var visibleEdges: [CanvasEdgeModel] {
-        cachedRenderSnapshot.visibleEdges
+        worldState.snapshot.visibleEdges
     }
 
     private var glowTheme: CanvasGlowTheme {
-        CanvasGlowTheme(rawValue: canvas.linkAnimationThemeRaw) ?? .blue
+        guard canvas.animationsEnabled else { return .off }
+        return CanvasGlowTheme(rawValue: canvas.linkAnimationThemeRaw) ?? .blue
     }
 
-    private var shouldAnimateGlow: Bool {
-        shouldAnimateGlow(edgeCount: visibleEdges.count)
-    }
-
-    private func shouldAnimateGlow(edgeCount: Int) -> Bool {
-        CanvasEdgeAnimationPolicy.shouldAnimateEdge(
-            theme: canvas.linkAnimationThemeRaw,
-            animationsEnabled: canvas.animationsEnabled,
-            reduceMotion: reduceMotion,
-            edgeCount: edgeCount,
-            isInteracting: isEdgeGlowSuspendingInteraction
-        )
+    private var flowEnabled: Bool {
+        isEnabled && windowAllowsFlow && scenePhase == .active && canvas.animationsEnabled &&
+            !isQuickNotePresented && organizationSelection == nil && pairedDraft == nil
     }
 
     private var isCanvasInteracting: Bool {
@@ -1046,15 +1152,6 @@ struct WorkspaceCanvasView: View {
         )
     }
 
-    private var cachedRenderSnapshot: CanvasRenderSnapshot {
-        worldDerivedCache.state(
-            nodes: workflowNodes,
-            resources: allResources,
-            snippets: snippets,
-            edges: edges
-        ).snapshot
-    }
-
     private var nodeInteractionHitPadding: CGFloat {
         CGFloat(worldScreenMetric(
             Double(CanvasNodeInteractionHitPolicy.contentShapePadding(hitSlop: CanvasNodeMetrics.interactionHitSlop))
@@ -1062,34 +1159,53 @@ struct WorkspaceCanvasView: View {
     }
 
     private var globalResources: [ResourcePinModel] {
-        orderedResourceMenuItems(allResources.filter { $0.scope == .global })
+        orderedResourceMenuItems(resourcesById.values.filter { $0.scope == .global })
     }
 
     private var currentWorkspaceResources: [ResourcePinModel] {
-        orderedResourceMenuItems(allResources.filter { $0.scope == .workspace && $0.workspaceId == canvas.workspaceId })
+        orderedResourceMenuItems(resourcesById.values.filter { $0.scope == .workspace })
     }
 
     private func orderedResourceMenuItems(_ resources: [ResourcePinModel]) -> [ResourcePinModel] {
-        resources.sorted {
-            let nameComparison = $0.displayName.localizedStandardCompare($1.displayName)
+        resources.map { (resource: $0, name: $0.displayName) }.sorted {
+            let nameComparison = $0.name.localizedStandardCompare($1.name)
             if nameComparison != .orderedSame {
                 return nameComparison == .orderedAscending
             }
-            return $0.id < $1.id
-        }
+            return $0.resource.id < $1.resource.id
+        }.map(\.resource)
     }
 
     @discardableResult
-    private func saveModelChanges(failurePrefix: String, successStatus: String? = nil) -> Bool {
+    private func saveModelChanges(
+        failurePrefix: String, successStatus: String? = nil,
+        validateGraph: Bool = false, allowingRepair: Bool = false
+    ) -> Bool {
         do {
-            try modelContext.save()
-            if let successStatus {
-                onStatus(successStatus)
+            let warning: String?
+            if isWorkweftBridge, validateGraph {
+                warning = try CanvasBridgeEditing.save(canvas, context: modelContext, allowingRepair: allowingRepair)
+            } else {
+                try modelContext.save()
+                warning = nil
             }
+            if let status = warning ?? successStatus { onStatus(status) }
             return true
         } catch {
             modelContext.rollback()
             onStatus("\(failurePrefix): \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func canBeginCanvasChange() -> Bool {
+        guard isEnabled else { return false }
+        guard isWorkweftBridge else { return true }
+        do {
+            try CanvasBridgeEditing.requireCleanContext(canvas, context: modelContext)
+            return true
+        } catch {
+            onStatus(error.localizedDescription)
             return false
         }
     }
@@ -1106,8 +1222,8 @@ struct WorkspaceCanvasView: View {
             zoom: zoom,
             viewportX: viewportX,
             viewportY: viewportY,
-            minimumZoom: CanvasNodeMetrics.zoomMinimum,
-            maximumZoom: CanvasNodeMetrics.zoomMaximum
+            minimumZoom: editBounds.zoom.lowerBound,
+            maximumZoom: editBounds.zoom.upperBound
         ) else {
             onStatus("\(failurePrefix): ignored invalid canvas viewport")
             return false
@@ -1121,11 +1237,23 @@ struct WorkspaceCanvasView: View {
         failurePrefix: String,
         successStatus: String? = nil
     ) -> Bool {
+        guard canBeginCanvasChange() else { return false }
+        var commit = commit
+        commit.viewportX = editBounds.position(commit.viewportX)
+        commit.viewportY = editBounds.position(commit.viewportY)
+        if canvas.zoom == commit.zoom, canvas.viewportX == commit.viewportX, canvas.viewportY == commit.viewportY {
+            navigationViewport = nil
+            if let successStatus { onStatus(successStatus) }
+            return true
+        }
         canvas.zoom = commit.zoom
         canvas.viewportX = commit.viewportX
         canvas.viewportY = commit.viewportY
         canvas.updatedAt = .now
-        return saveModelChanges(failurePrefix: failurePrefix, successStatus: successStatus)
+        let saved = saveModelChanges(failurePrefix: failurePrefix, successStatus: successStatus,
+            validateGraph: true, allowingRepair: true)
+        if saved { navigationViewport = nil }
+        return saved
     }
 
     var body: some View {
@@ -1134,7 +1262,7 @@ struct WorkspaceCanvasView: View {
 
             VStack(spacing: 10) {
                 HStack(spacing: 12) {
-                    canvasLeftRail
+                    canvasLeftRail(compact: proxy.size.height - (isWorkweftBridge ? 0 : taskPanelHeight + 10) < 600)
                         .frame(width: CanvasSideRailLayout.leftRailWidth)
                     canvasSurface
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1147,14 +1275,18 @@ struct WorkspaceCanvasView: View {
 
                 if !isWorkweftBridge {
                     WorkspaceTodoBoardView(
-                    workspaceId: canvas.workspaceId,
-                    resources: resources,
-                    todos: todos,
-                    groups: todoGroups,
-                    isOpen: $isTodoPanelOpen,
-                    isDoneColumnOpen: $isTodoDoneColumnOpen,
-                    onStatus: onStatus,
-                    expandedHeight: taskPanelHeight
+                        workspaceId: canvas.workspaceId,
+                        resources: resources,
+                        todos: todos,
+                        groups: todoGroups,
+                        isOpen: $isTodoPanelOpen,
+                        isDoneColumnOpen: $isTodoDoneColumnOpen,
+                        onStatus: onStatus,
+                        expandedHeight: taskPanelHeight,
+                        initialTaskID: organizedTaskID,
+                        onInitialTaskHandled: { id in
+                            if organizedTaskID == id { organizedTaskID = nil }
+                        }
                     )
                 }
             }
@@ -1166,10 +1298,17 @@ struct WorkspaceCanvasView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isTodoDoneColumnOpen)
         .sheet(item: $organizationSelection) { selection in
             OrganizationSheet(selection: selection) { proposal, request in
-                try OrganizationApplyService.apply(proposal, request: request, selection: selection,
+                let taskID = try OrganizationApplyService.apply(proposal, request: request, selection: selection,
                     canvas: canvas, context: modelContext, undoManager: undoManager, onUndoError: onStatus)
-                if request.intent == .extractTasks { isTodoPanelOpen = true }
-                onStatus("Organization applied. Use Undo to restore the previous state.")
+                if let taskID {
+                    // The board consumes the target once, after both the row
+                    // and the expanded panel exist. Preserve the user's layout.
+                    organizedTaskID = taskID
+                    onStatus(isTodoPanelOpen ? "Tasks added. Use Undo to remove them."
+                        : "Tasks added. Open Tasks to see them, or use Undo to remove them.")
+                } else {
+                    onStatus("Organization applied. Use Undo to restore the previous state.")
+                }
             }
         }
         .sheet(isPresented: $isQuickNotePresented) {
@@ -1178,12 +1317,20 @@ struct WorkspaceCanvasView: View {
                 let node = CanvasNodeModel(canvasId: canvas.id, title: title, body: body,
                     nodeType: .note, x: point.x, y: point.y,
                     width: CanvasNodeMetrics.noteWidth, height: CanvasNodeMetrics.noteHeight)
-                modelContext.insert(node)
-                do { try modelContext.save() }
-                catch { modelContext.rollback(); throw error }
+                try CanvasBridgeEditing.insert(node, canvas: canvas, context: modelContext)
                 selectedNodeIDs = [node.id]
                 selectedEdgeIDs = []
-                onStatus("Note saved. Select it to organize or turn it into tasks.")
+                onStatus(isWorkweftBridge ? "Note saved." : "Note saved. Select it to organize or turn it into tasks.")
+            }
+        }
+        .sheet(item: $pairedDraft) { draft in
+            PairedCardTextSheet(draft: draft) { text in
+                guard let node = workflowNodeById[draft.id] else {
+                    throw WorkweftBridgeError("This card is no longer available. Copy your draft before closing.")
+                }
+                let warning = try CanvasBridgeEditing.saveText(text, draft: draft, node: node,
+                    canvas: canvas, context: modelContext)
+                onStatus(warning ?? "Card text saved.")
             }
         }
         .onAppear {
@@ -1200,10 +1347,10 @@ struct WorkspaceCanvasView: View {
             .onChange(of: canvasDefaultZoomPercent) { _, _ in
                 onStatus("Canvas display baseline updated")
             }
-            .onChange(of: edges.map(\.id)) { _, edgeIDs in
+            .onChange(of: worldState.edgeIDs) { _, edgeIDs in
                 selectedEdgeIDs.formIntersection(Set(edgeIDs))
             }
-            .onChange(of: nodes.map(\.id)) { _, nodeIDs in
+            .onChange(of: worldState.nodeIDs) { _, nodeIDs in
                 reconcileNodeState(existingNodeIDs: Set(nodeIDs))
             }
             .onChange(of: canvasNodeOwnershipObservation, initial: true) { _, _ in
@@ -1214,6 +1361,8 @@ struct WorkspaceCanvasView: View {
             }
             .onChange(of: canvas.id) { _, _ in
                 organizationSelection = nil
+                organizedTaskID = nil
+                pairedDraft = nil
                 isQuickNotePresented = false
                 initializeTodoPanelDefaults()
                 resetTransientCanvasInteractionState()
@@ -1262,7 +1411,7 @@ struct WorkspaceCanvasView: View {
             }
             selectedNodeIDs = [request.nodeID]
             selectedEdgeIDs = []
-            fitViewport(to: [node], status: "Opened card")
+            fitViewport(to: [node], status: "Opened card", temporary: isWorkweftBridge)
         case .rejectAndConsume, .defer:
             break
         }
@@ -1297,6 +1446,7 @@ struct WorkspaceCanvasView: View {
 
     private func resetTransientCanvasInteractionState() {
         interactionFrameDriver.cancelAll()
+        navigationViewport = nil
         flushPendingNodeTextCommits()
         selectedNodeIDs.removeAll()
         selectedEdgeIDs.removeAll()
@@ -1323,7 +1473,6 @@ struct WorkspaceCanvasView: View {
         transientEdgeControlPoints.removeAll()
         frameDragControlPointEdgeIDs.removeAll()
         frameDragControlPointSnapshotsByID.removeAll()
-        didAlignLeftRailScroll = false
     }
 
     private var canvasCommandShortcuts: some View {
@@ -1354,235 +1503,246 @@ struct WorkspaceCanvasView: View {
         return min(240, max(180, availableHeight * 0.22))
     }
 
-    private var canvasLeftRail: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                Color.clear
-                    .frame(height: 0)
-                    .id("canvas-left-rail-top")
-
-                HStack(alignment: .top, spacing: 8) {
-                    Text("Canvas")
-                        .font(.headline)
-                    Spacer(minLength: 4)
-                    HStack(spacing: 6) {
-                        Button {
-                            toggleRightRailPanel(.inspector)
-                        } label: {
-                            Image(systemName: "sidebar.right")
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(CanvasRailButtonStyle(isActive: canvasRightRailPanel == .inspector))
-                        .tint(canvasRightRailPanel == .inspector ? .accentColor : nil)
-                        .help(canvasRightRailPanel == .inspector ? "Hide canvas inspector" : "Show canvas inspector")
-                        .accessibilityLabel(canvasRightRailPanel == .inspector ? "Hide canvas inspector" : "Show canvas inspector")
-                    }
-                }
-
-                if !isWorkweftBridge {
+    private func canvasLeftRail(compact: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Canvas").font(.headline)
+                Spacer(minLength: 4)
                 Button {
-                    isTodoPanelOpen.toggle()
+                    toggleRightRailPanel(.inspector)
                 } label: {
-                    Label(isTodoPanelOpen ? "Close Tasks" : "Open Tasks", systemImage: "checklist")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "sidebar.right").frame(width: 16, height: 16)
                 }
-                .buttonStyle(CanvasRailButtonStyle(isActive: isTodoPanelOpen))
-                .tint(isTodoPanelOpen ? .accentColor : nil)
-                .help(isTodoPanelOpen ? "Close workspace tasks" : "Open workspace tasks")
-
-                Button {
-                    flushPendingScrollZoomCommit()
-                    flushPendingNodeTextCommits()
-                    let selection = OrganizationSelection(canvas: canvas,
-                        nodes: workflowNodes.filter { selectedNodeIDs.contains($0.id) },
-                        contextNodes: workflowNodes, edges: visibleEdges)
-                    if !selection.cards.isEmpty { organizationSelection = selection }
-                } label: {
-                    Label("Organize selected", systemImage: "sparkles")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(CanvasRailButtonStyle())
-                .disabled(!workflowNodes.contains {
-                    selectedNodeIDs.contains($0.id) && !$0.locked && $0.nodeType != .groupFrame
-                })
-                .help("Select editable cards to summarize, group, extract tasks, or arrange. Preview before applying.")
-                }
-
-                GroupBox("Add") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if !isWorkweftBridge {
-                        Menu {
-                            resourceMenuSection(title: "Global Library", resources: globalResources)
-                            if !currentWorkspaceResources.isEmpty {
-                                Divider()
-                                resourceMenuSection(title: "Current Workspace", resources: currentWorkspaceResources)
-                            }
-                        } label: {
-                            Label("Resource", systemImage: "folder.badge.plus")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .disabled(allResources.isEmpty)
-
-                        Menu {
-                            ForEach(snippets) { snippet in
-                                Button(snippet.title) { addSnippetNode(snippet) }
-                            }
-                        } label: {
-                            Label("Prompt / Command", systemImage: "text.badge.plus")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .disabled(snippets.isEmpty)
-
-                        Menu {
-                            ForEach(workspaces.filter { $0.id != canvas.workspaceId }) { workspace in
-                                Button(workspace.title) { addWorkspaceNode(workspace) }
-                            }
-                        } label: {
-                            Label("Workspace", systemImage: "rectangle.3.group")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .disabled(workspaces.filter { $0.id != canvas.workspaceId }.isEmpty)
-
-                        HStack(spacing: 6) {
-                            TextField("Web address", text: $webCardDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .accessibilityLabel("Web address for a new card")
-                                .onSubmit(addWebNode)
-                            Button {
-                                addWebNode()
-                            } label: {
-                                Image(systemName: "plus")
-                                    .frame(width: 20, height: 18)
-                            }
-                            .accessibilityLabel("Add web page card")
-                            .help("Add web page card")
-                        }
-                        }
-
-                        Button {
-                            addNoteNode()
-                        } label: {
-                            Label("Note", systemImage: "note.text.badge.plus")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
-                        Button {
-                            addFrameNode()
-                        } label: {
-                            Label("Organization Frame", systemImage: "rectangle.dashed")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .buttonStyle(CanvasRailButtonStyle())
-                }
-
-                GroupBox("Mode") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(CanvasInteractionMode.allCases) { item in
-                            Button {
-                                mode = item
-                                selectionRect = nil
-                                connectionSourceNodeId = nil
-                            } label: {
-                                Label(item.title, systemImage: item.systemImage)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(CanvasRailButtonStyle(isActive: mode == item))
-                            .tint(mode == item ? .accentColor : nil)
-                            .keyboardShortcut(item.shortcut, modifiers: .command)
-                            .accessibilityValue(mode == item ? "Selected" : "")
-                        }
-
-                        Toggle("Single Connect", isOn: $connectSingleShot)
-                            .toggleStyle(.checkbox)
-                            .help("After creating a link, return to Select mode.")
-                    }
-                }
-
-                GroupBox("Zoom") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Button {
-                                setZoom(effectiveZoom - zoomBaseline * CanvasNodeMetrics.zoomDisplayStep)
-                            } label: {
-                                Image(systemName: "minus.magnifyingglass")
-                            }
-                            .help("Zoom out")
-                            .accessibilityLabel("Zoom out")
-                            Button {
-                                setZoom(zoomBaseline)
-                            } label: {
-                                Text("\(CanvasZoomScale.displayPercent(forZoom: effectiveZoom, baseline: zoomBaseline))%")
-                                    .monospacedDigit()
-                            }
-                            .help("Reset canvas scale to 100%")
-                            .accessibilityLabel("Reset canvas scale to 100%")
-                            Button {
-                                setZoom(effectiveZoom + zoomBaseline * CanvasNodeMetrics.zoomDisplayStep)
-                            } label: {
-                                Image(systemName: "plus.magnifyingglass")
-                            }
-                            .help("Zoom in")
-                            .accessibilityLabel("Zoom in")
-                        }
-                        HStack {
-                            Button {
-                                fitAllNodes()
-                            } label: {
-                                Image(systemName: "arrow.down.left.and.arrow.up.right")
-                            }
-                            .help("Fit all cards")
-                            .accessibilityLabel("Fit all cards")
-                            .disabled(workflowNodes.isEmpty)
-
-                            Button {
-                                fitSelectedNodes()
-                            } label: {
-                                Image(systemName: "scope")
-                            }
-                            .help("Fit selected cards")
-                            .accessibilityLabel("Fit selected cards")
-                            .disabled(selectedNodeIDs.isEmpty)
-                        }
-                    }
-                    .buttonStyle(CanvasRailButtonStyle())
-                }
-
-                GroupBox("Glow") {
-                    Picker("Glow", selection: Binding(
-                        get: { glowTheme },
-                        set: { theme in
-                            canvas.linkAnimationThemeRaw = theme.rawValue
-                            canvas.animationsEnabled = theme != .off
-                            canvas.updatedAt = .now
-                            saveModelChanges(failurePrefix: "Could not save glow setting")
-                        }
-                    )) {
-                        ForEach(CanvasGlowTheme.allCases) { theme in
-                            Text(theme.title).tag(theme)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                }
+                .buttonStyle(CanvasRailButtonStyle(isActive: canvasRightRailPanel == .inspector))
+                .help(canvasRightRailPanel == .inspector ? "Hide canvas inspector" : "Show canvas inspector")
+                .accessibilityLabel(canvasRightRailPanel == .inspector ? "Hide canvas inspector" : "Show canvas inspector")
             }
-            .frame(width: CanvasSideRailLayout.leftRailWidth - 24, alignment: .topLeading)
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: compact ? 10 : 14) {
+                    canvasAddControls
+                    canvasModeControls(compact: compact)
+                    if !isWorkweftBridge { organizeSelectionButton }
+                    canvasFlowPicker
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
             }
             .defaultScrollAnchor(.top)
-            .onAppear {
-            guard !didAlignLeftRailScroll else { return }
-            didAlignLeftRailScroll = true
-            DispatchQueue.main.async {
-                proxy.scrollTo("canvas-left-rail-top", anchor: .top)
-            }
-        }
+            .id(canvas.id)
+
+            Divider().padding(.horizontal, 12)
+            canvasZoomControls.padding(12)
         }
         .font(.system(size: 12))
         .groupBoxStyle(CanvasRailSectionStyle())
         .background(Color(nsColor: .windowBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var canvasAddControls: some View {
+        GroupBox("Add") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Button(action: addNoteNode) {
+                        Label("Note", systemImage: "note.text.badge.plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .help("Add a note (⇧⌘N)")
+
+                    Button(action: addFrameNode) {
+                        Label("Frame", systemImage: "rectangle.dashed")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .help("Add an organization frame")
+                }
+
+                if !isWorkweftBridge {
+                    Menu {
+                        let currentResources = currentWorkspaceResources
+                        resourceMenuSection(title: "Global Library", resources: globalResources)
+                        if !currentResources.isEmpty {
+                            Divider()
+                            resourceMenuSection(title: "Current Workspace", resources: currentResources)
+                        }
+                    } label: {
+                        Label("Resource", systemImage: "folder.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .disabled(resourcesById.isEmpty)
+                    .help(resourcesById.isEmpty ? "Drop a file or folder onto the canvas" : "Add a resource card")
+
+                    Menu {
+                        ForEach(snippets) { snippet in
+                            Button(snippet.title) { addSnippetNode(snippet) }
+                        }
+                    } label: {
+                        Label("Snippet", systemImage: "text.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .disabled(snippets.isEmpty)
+                    .help("Add a prompt or command from Snippets")
+
+                    Menu {
+                        ForEach(workspaces) { workspace in
+                            Button(workspace.title) { addWorkspaceNode(workspace) }
+                        }
+                    } label: {
+                        Label("Workspace", systemImage: "rectangle.3.group")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .disabled(workspaces.isEmpty)
+
+                    HStack(spacing: 6) {
+                        TextField("Web address", text: $webCardDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Web address for a new card")
+                            .onSubmit(addWebNode)
+                        Button(action: addWebNode) {
+                            Image(systemName: "plus").frame(width: 16, height: 16)
+                        }
+                        .disabled(webCardDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel("Add web page card")
+                        .help("Add web page card")
+                    }
+                }
+            }
+            .buttonStyle(CanvasRailButtonStyle())
+        }
+    }
+
+    private func canvasModeControls(compact: Bool) -> some View {
+        let layout = compact
+            ? AnyLayout(HStackLayout(spacing: 6))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+        return GroupBox("Mode") {
+            VStack(alignment: .leading, spacing: 6) {
+                layout {
+                    ForEach(CanvasInteractionMode.allCases) { item in
+                        Button {
+                            mode = item
+                            selectionRect = nil
+                            connectionSourceNodeId = nil
+                        } label: {
+                            if compact {
+                                Image(systemName: item.systemImage)
+                                    .frame(maxWidth: .infinity, minHeight: 16)
+                            } else {
+                                HStack {
+                                    Label(item.title, systemImage: item.systemImage)
+                                    Spacer(minLength: 4)
+                                    Text("⌘\(String(item.shortcut.character))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        .buttonStyle(CanvasRailButtonStyle(isActive: mode == item))
+                        .keyboardShortcut(item.shortcut, modifiers: .command)
+                        .help("\(item.title) (⌘\(String(item.shortcut.character)))\n\(item.help)")
+                        .accessibilityLabel(item.title)
+                        .accessibilityValue(mode == item ? "Selected" : "")
+                    }
+                }
+
+                Toggle("Single Connect", isOn: $connectSingleShot)
+                    .toggleStyle(.checkbox)
+                    .help("After creating a link, return to Select mode.")
+            }
+        }
+    }
+
+    private var organizeSelectionButton: some View {
+        Button {
+            flushPendingScrollZoomCommit()
+            flushPendingNodeTextCommits()
+            let selection = OrganizationSelection(canvas: canvas,
+                nodes: workflowNodes.filter { selectedNodeIDs.contains($0.id) },
+                contextNodes: workflowNodes, edges: visibleEdges)
+            if !selection.cards.isEmpty { organizationSelection = selection }
+        } label: {
+            Label("Organize selected", systemImage: "sparkles")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(CanvasRailButtonStyle())
+        .disabled(!selectedNodeIDs.contains { id in
+            guard let node = workflowNodeById[id] else { return false }
+            return !node.locked && node.nodeType != .groupFrame
+        })
+        .help("Select editable cards to summarize, group, extract tasks, or arrange. Preview before applying.")
+    }
+
+    private var canvasFlowPicker: some View {
+        Picker("Link flow", selection: Binding(
+            get: { glowTheme },
+            set: { theme in
+                canvas.linkAnimationThemeRaw = theme.rawValue
+                canvas.animationsEnabled = theme != .off
+                canvas.updatedAt = .now
+                saveModelChanges(failurePrefix: "Could not save glow setting")
+            }
+        )) {
+            ForEach(CanvasGlowTheme.allCases) { theme in
+                Text(theme.title).tag(theme)
+            }
+        }
+        .pickerStyle(.menu)
+        .help("Link animation pauses in inactive windows, Low Power Mode and Reduce Motion.")
+    }
+
+    private var canvasZoomControls: some View {
+        let percent = CanvasZoomScale.displayPercent(forZoom: effectiveZoom, baseline: zoomBaseline)
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    setZoom(effectiveZoom - zoomBaseline * CanvasNodeMetrics.zoomDisplayStep)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass").frame(width: 20, height: 16)
+                }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(effectiveZoom <= editBounds.zoom.lowerBound)
+                .help("Zoom out (⌘−)")
+                .accessibilityLabel("Zoom out")
+
+                Button { setZoom(zoomBaseline) } label: {
+                    Text("\(percent)%").monospacedDigit().frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut("0", modifiers: .command)
+                .help("Reset canvas scale to 100% (⌘0)")
+                .accessibilityLabel("Reset canvas scale to 100%")
+                .accessibilityValue("\(percent)%")
+
+                Button {
+                    setZoom(effectiveZoom + zoomBaseline * CanvasNodeMetrics.zoomDisplayStep)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass").frame(width: 20, height: 16)
+                }
+                .keyboardShortcut("+", modifiers: .command)
+                .disabled(effectiveZoom >= editBounds.zoom.upperBound)
+                .help("Zoom in (⌘+)")
+                .accessibilityLabel("Zoom in")
+            }
+            HStack(spacing: 6) {
+                Button(action: fitAllNodes) {
+                    Text("Fit All").lineLimit(1).frame(width: 48)
+                }
+                .help("Fit all cards")
+                .accessibilityLabel("Fit all cards")
+                .disabled(workflowNodes.isEmpty)
+
+                Button(action: fitSelectedNodes) {
+                    Text("Fit Selection").lineLimit(1).fixedSize().frame(maxWidth: .infinity)
+                }
+                .help("Fit selected cards")
+                .accessibilityLabel("Fit selected cards")
+                .disabled(selectedNodeIDs.isEmpty)
+            }
+        }
+        .buttonStyle(CanvasRailButtonStyle())
     }
 
     @ViewBuilder
@@ -1619,148 +1779,165 @@ struct WorkspaceCanvasView: View {
     }
 
     private var canvasInspectorRail: some View {
-        GeometryReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
-                VStack(alignment: .leading, spacing: 14) {
-                    GroupBox("Selection") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(selectionSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Button { openSelectedNode() } label: {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("Selection") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(selectionSummary)
+                            .font(.callout)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(selectionSummary)
+                        if let selectedNode {
+                            Button(action: openSelectedNode) {
                                 Label("Open", systemImage: "arrow.up.forward.app")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .disabled(selectedNode == nil)
-
-                            Button { copySelectedNode() } label: {
+                            Button(action: copySelectedNode) {
                                 Label("Copy", systemImage: "doc.on.doc")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .disabled(selectedNode == nil)
-
-                            Button { createAliasForSelectedNode() } label: {
-                                Label("Alias", systemImage: "arrowshape.turn.up.right")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            if selectedResource != nil {
+                                Button(action: createAliasForSelectedNode) {
+                                    Label("Create Alias", systemImage: "arrowshape.turn.up.right")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
-                            .disabled(selectedResource == nil)
-
-                            Button(role: .destructive) { deleteSelectedNodes() } label: {
-                                Label("Delete Card", systemImage: "trash")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            if selectedNode.locked {
+                                Label("Locked", systemImage: "lock").foregroundStyle(.secondary)
                             }
-                            .disabled(selectedNodeIDs.isEmpty || selectedNodeIDsContainLockedNode)
                         }
-                        .buttonStyle(.bordered)
-                    }
-
-                    GroupBox("Connections") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(connectionSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Button { connectSelected() } label: {
-                                Label("Connect Selected", systemImage: "link")
+                        if !selectedNodeIDs.isEmpty {
+                            Button(role: .destructive, action: deleteSelectedNodes) {
+                                Label(selectedNodeIDs.count == 1 ? "Delete Card" : "Delete Cards", systemImage: "trash")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .disabled(!CanvasConnectSelectedKeyboardCommandPolicy.canConnectSelected(selectedNodeCount: selectedNodeIDs.count))
-
-                            Button { startLinkCommand() } label: {
-                                Label("Start Link From Card", systemImage: "arrowshape.turn.up.right")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .disabled(!CanvasStartLinkKeyboardCommandPolicy.canStartLink(selectedNodeCount: selectedNodeIDs.count))
-
-                            Button { reverseSelectedLink() } label: {
-                                Label("Reverse Selected Link", systemImage: "arrow.left.arrow.right")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .disabled(selectedEdgeIDs.count != 1)
-
-                            Button(role: .destructive) { deleteSelectedConnections() } label: {
-                                Label(selectedEdgeIDs.isEmpty ? "Delete Link Between Cards" : "Delete Selected Link", systemImage: "link.badge.minus")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .disabled(selectedEdgeIDs.isEmpty && selectedNodeIDs.count != 2)
+                            .disabled(selectedNodeIDsContainLockedNode)
                         }
-                        .buttonStyle(.bordered)
                     }
+                }
 
+                if !selectedEdgeIDs.isEmpty || selectedNodeIDs.count == 1 || selectedNodeIDs.count == 2 {
+                    canvasConnectionControls
+                }
+
+                if let selectedNode, !selectedNode.locked {
                     GroupBox("Card Color") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if let selectedNode {
-                                CanvasCardColorEditor(
-                                    styleRaw: selectedNode.accentColorRaw,
-                                    onStyleChange: { updateNodeColor(selectedNode, to: $0) }
-                                )
-                            } else {
-                                Text("Select one card to edit its color.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
+                        CanvasCardColorEditor(
+                            styleRaw: selectedNode.accentColorRaw,
+                            onStyleChange: { updateNodeColor(selectedNode, to: $0) }
+                        )
+                        .id(selectedNode.id)
                     }
+                }
 
-                    GroupBox("Layout") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button { alignLeft() } label: {
+                GroupBox("Layout") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if selectedNodeIDs.count > 1 {
+                            Button(action: alignLeft) {
                                 Label("Align Left", systemImage: "align.horizontal.left")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .disabled(selectedNodeIDs.count < 2 || selectedNodeIDsContainLockedNode)
+                            .disabled(selectedNodeIDsContainLockedNode)
 
-                            Button { alignTop() } label: {
+                            Button(action: alignTop) {
                                 Label("Align Top", systemImage: "align.vertical.top")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .disabled(selectedNodeIDs.count < 2 || selectedNodeIDsContainLockedNode)
-
-                            Button { autoArrange() } label: {
-                                Label("Auto Arrange", systemImage: "square.grid.3x3")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .disabled(!hasMutableCanvasNodes)
+                            .disabled(selectedNodeIDsContainLockedNode)
                         }
-                        .buttonStyle(.bordered)
+                        Button(action: autoArrange) {
+                            Label("Auto Arrange", systemImage: "square.grid.3x3")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .disabled(!hasMutableCanvasNodes)
+                        .help("Arrange the whole canvas. Locked groups stay in place.")
                     }
                 }
-                .padding(12)
-                .frame(
-                    width: CanvasSideRailLayout.rightRailScrollableContentWidth(railWidth: proxy.size.width),
-                    alignment: .topLeading
-                )
+            }
+            .buttonStyle(.bordered)
+            .groupBoxStyle(CanvasRailSectionStyle())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var canvasConnectionControls: some View {
+        GroupBox("Connections") {
+            VStack(alignment: .leading, spacing: 6) {
+                if let id = selectedEdgeIDs.first, let edge = worldState.snapshot.edgeById[id] {
+                    if let source = workflowNodeById[edge.sourceNodeId], let target = workflowNodeById[edge.targetNodeId] {
+                        Text("\(source.title) → \(target.title)")
+                            .lineLimit(3)
+                            .help("\(source.title) → \(target.title)")
+                    }
+                    if !edge.label.isEmpty {
+                        Text(edge.label)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(3)
+                            .help(edge.label)
+                    }
+                }
+                if mode == .connect || !selectedEdgeIDs.isEmpty {
+                    Text(connectionSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if selectedNodeIDs.count == 1 {
+                    Button(action: startLinkCommand) {
+                        Label("Start Link", systemImage: "arrowshape.turn.up.right")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .help("Start a link from this card (⌘L)")
+                }
+                if selectedNodeIDs.count == 2 {
+                    Button(action: connectSelected) {
+                        Label("Connect Cards", systemImage: "link")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .help("Connect selected cards (⇧⌘L)")
+                }
+                if selectedEdgeIDs.count == 1 {
+                    Button(action: reverseSelectedLink) {
+                        Label("Reverse Link", systemImage: "arrow.left.arrow.right")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .help("Reverse selected link (⇧⌘R)")
+                }
+                if !selectedEdgeIDs.isEmpty || selectedNodeIDs.count == 2 {
+                    Button(role: .destructive, action: deleteSelectedConnections) {
+                        Label("Delete Link", systemImage: "link.badge.minus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .help("Delete only the connection. Keep both cards.")
+                }
             }
         }
-        .background(.thinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private var canvasSurface: some View {
         GeometryReader { proxy in
-            let worldState = worldDerivedCache.state(
-                nodes: workflowNodes,
-                resources: allResources,
-                snippets: snippets,
-                edges: edges
-            )
             let snapshot = worldState.snapshot
             let worldTransform = liveWorldTransform
             let nodeVisibleRect = worldVisibleScreenRect(for: proxy.size)
             let edgeVisibleRect = worldEdgeVisibleScreenRect(for: proxy.size)
-            let edgeRenderRect = worldEdgeRenderRect(for: edgeVisibleRect)
+            // Keep overscan for candidate selection and handles, never for the
+            // raster backing itself. A small guard covers the largest arrow.
+            let edgeViewport = worldEdgeRenderRect(for: proxy.size)
             let edgeScreenMetrics = worldEdgeScreenMetrics
-            let edgeRasterPlan = worldEdgeRasterPlan(for: edgeRenderRect)
             let edgeControlMetrics = worldEdgeControlScreenMetrics
-            let worldControlPoints = worldTransientEdgeControlPoints
-            let visibleFrameNodes = snapshot.frameNodes.filter { shouldRenderNode($0, in: nodeVisibleRect) }
-            let visibleCardNodes = snapshot.cardNodes.filter { shouldRenderNode($0, in: nodeVisibleRect) }
+            let hitSlop = worldScreenMetric(CanvasNodeMetrics.interactionHitSlop, liveWorldScale: worldTransform.scale)
+            let visible = snapshot.visibleNodes(
+                in: nodeVisibleRect.insetBy(dx: -hitSlop, dy: -hitSlop),
+                retaining: retainedNodeIDs
+            )
+            let visibleFrameNodes = visible.frames
+            let visibleCardNodes = visible.cards
             let visibleNodeCount = visibleFrameNodes.count + visibleCardNodes.count
-            let workspaceLookup = Dictionary(workspaces.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let movingNodeIDs = Set(nodeDragStart.keys)
                 .union(resizingNodeId.map { [$0] } ?? [])
             let transientControlEdgeIDs = Set(transientEdgeControlPoints.keys).union(edgeControlDragStart.keys)
@@ -1782,7 +1959,7 @@ struct WorkspaceCanvasView: View {
                 baselineZoom: zoomBaseline,
                 isInteracting: isCanvasInteracting,
                 isAnimationSuspendingInteraction: isEdgeGlowSuspendingInteraction,
-                animationsEnabled: canvas.animationsEnabled,
+                animationsEnabled: flowEnabled,
                 reduceMotion: reduceMotion,
                 animationTheme: canvas.linkAnimationThemeRaw
             )
@@ -1848,15 +2025,19 @@ struct WorkspaceCanvasView: View {
                 shouldIncludeEdge: shouldIncludeCanvasEdge
             )
             .filter(shouldKeepEdgeSegment)
-            let routedPointCount = edgeSegments.reduce(0) { $0 + $1.routePoints.count }
+            let paint = CanvasEdgePaintPlan(segments: edgeSegments, renderRect: edgeViewport)
+            let edgeRenderRect = paint.backingRect(
+                in: edgeViewport, scale: worldTransform.scale, margin: edgeScreenMetrics.paintMargin
+            )
+            let edgeRasterPlan = worldEdgeRasterPlan(for: edgeRenderRect)
             let edgeAnimationTimelinePlan = CanvasEdgeAnimationPolicy.effectiveTimelinePlan(
                 preferredFrameRate: CanvasAnimationFrameRate.resolved(canvasAnimationFrameRateRaw),
                 theme: canvas.linkAnimationThemeRaw,
-                animationsEnabled: canvas.animationsEnabled,
+                animationsEnabled: flowEnabled,
                 reduceMotion: reduceMotion,
-                visibleEdgeCount: edgeSegments.count,
+                visibleEdgeCount: paint.paths.count,
                 visibleCardCount: visibleCardNodes.count,
-                routedPointCount: routedPointCount,
+                routedPointCount: paint.routedPointCount,
                 zoom: effectiveZoom,
                 baselineZoom: zoomBaseline,
                 isInteracting: isEdgeGlowSuspendingInteraction
@@ -1875,38 +2056,39 @@ struct WorkspaceCanvasView: View {
                         )
                     }
 
-                edgeStrokeLayer(
-                    edgeSegments,
-                    animationMinimumInterval: edgeAnimationMinimumInterval,
-                    renderRect: edgeRenderRect,
-                    transientControlPoints: worldControlPoints,
-                    screenMetrics: edgeScreenMetrics,
-                    rasterPlan: edgeRasterPlan
-                )
+                if !paint.paths.isEmpty {
+                    edgeStrokeLayer(
+                        paint.paths,
+                        animationMinimumInterval: edgeAnimationMinimumInterval,
+                        renderRect: edgeRenderRect,
+                        screenMetrics: edgeScreenMetrics,
+                        rasterPlan: edgeRasterPlan
+                    )
                     .zIndex(CanvasEdgeLayerZIndexPolicy.strokeLayer)
+                }
 
                 ForEach(visibleCardNodes) { node in
                     cardNodeView(
                         node,
                         snapshot: snapshot,
-                        workspaceLookup: workspaceLookup,
-                        visibleNodeCount: visibleNodeCount,
-                        animateVisibleEdges: animateVisibleEdges
+                        workspaceLookup: workspacesById,
+                        visibleNodeCount: visibleNodeCount
                     )
                 }
 
-                CanvasEdgeArrowHeadLayer(
-                    segments: edgeSegments,
-                    transientControlPoints: worldControlPoints,
-                    selectedEdgeIDs: selectedEdgeIDs,
-                    theme: glowTheme,
-                    isAnimated: animateVisibleEdges,
-                    arrowLength: edgeScreenMetrics.arrowLength,
-                    arrowHalfWidth: edgeScreenMetrics.arrowHalfWidth,
-                    renderRect: edgeRenderRect,
-                    rasterPlan: edgeRasterPlan
-                )
+                if !paint.arrowSegments.isEmpty {
+                    CanvasEdgeArrowHeadLayer(
+                        segments: paint.arrowSegments,
+                        selectedEdgeIDs: selectedEdgeIDs,
+                        theme: glowTheme,
+                        isAnimated: animateVisibleEdges,
+                        arrowLength: edgeScreenMetrics.arrowLength,
+                        arrowHalfWidth: edgeScreenMetrics.arrowHalfWidth,
+                        renderRect: edgeRenderRect,
+                        rasterPlan: edgeRasterPlan
+                    )
                     .zIndex(CanvasEdgeLayerZIndexPolicy.arrowHeadLayer)
+                }
 
                 ForEach(visibleResizeNodes) { node in
                     resizeHandle(for: node)
@@ -1981,24 +2163,26 @@ struct WorkspaceCanvasView: View {
                 }
 
                 if workflowNodes.isEmpty {
-                    CanvasEmptyStateView(onAddNote: addNoteNode)
+                    CanvasEmptyStateView(allowsFileDrop: !isWorkweftBridge, onAddNote: addNoteNode)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .zIndex(3.6)
                 }
             }
             .coordinateSpace(name: "workspace-canvas-surface")
             .overlay {
-                CanvasScrollWheelMonitor { deltaY, location in
-                    interactionFrameDriver.submitScroll(
-                        CanvasScrollFrameSample(
-                            deltaY: deltaY,
-                            location: CanvasEdgePoint(x: Double(location.x), y: Double(location.y))
-                        )
-                    ) { sample in
-                        zoomFromScroll(
-                            deltaY: sample.deltaY,
-                            location: CGPoint(x: sample.location.x, y: sample.location.y)
-                        )
+                if isEnabled {
+                    CanvasScrollWheelMonitor(onFlowAvailability: { windowAllowsFlow = $0 }) { deltaY, location in
+                        interactionFrameDriver.submitScroll(
+                            CanvasScrollFrameSample(
+                                deltaY: deltaY,
+                                location: CanvasEdgePoint(x: Double(location.x), y: Double(location.y))
+                            )
+                        ) { sample in
+                            zoomFromScroll(
+                                deltaY: sample.deltaY,
+                                location: CGPoint(x: sample.location.x, y: sample.location.y)
+                            )
+                        }
                     }
                 }
             }
@@ -2031,8 +2215,8 @@ struct WorkspaceCanvasView: View {
                 if let transientZoom {
                     persistCanvasViewport(
                         zoom: transientZoom,
-                        viewportX: canvas.viewportX + Double(transientZoomViewportOffset.width),
-                        viewportY: canvas.viewportY + Double(transientZoomViewportOffset.height),
+                        viewportX: baseViewportX + Double(transientZoomViewportOffset.width),
+                        viewportY: baseViewportY + Double(transientZoomViewportOffset.height),
                         failurePrefix: "Could not save canvas zoom"
                     )
                 }
@@ -2043,7 +2227,7 @@ struct WorkspaceCanvasView: View {
             })
             .onDrop(
                 of: [UTType.fileURL],
-                delegate: CanvasFileDropDelegate(isTargeted: $isDropTarget) { providers, location in
+                delegate: CanvasFileDropDelegate(isTargeted: $isDropTarget, isEnabled: !isWorkweftBridge) { providers, location in
                     _ = FileDropLoader.loadFileURLs(from: providers) { urls in
                         importDroppedResources(urls, at: location)
                     }
@@ -2121,7 +2305,8 @@ struct WorkspaceCanvasView: View {
             onConnect: { performCardButtonAction(node) { connectButtonTapped(node) } },
             onDelete: { performCardButtonAction(node) { delete(node) } },
             onTitleChange: { updateNodeTitle(node, to: $0) },
-            onNoteChange: { updateNodeBody(node, to: $0) }
+            onNoteChange: { updateNodeBody(node, to: $0) },
+            isPaired: isWorkweftBridge
         )
         .frame(width: scaledLayout.contentWidth, height: scaledLayout.contentHeight)
         .scaleEffect(CGFloat(scaledLayout.zoom))
@@ -2143,8 +2328,7 @@ struct WorkspaceCanvasView: View {
         _ node: CanvasNodeModel,
         snapshot: CanvasRenderSnapshot,
         workspaceLookup: [String: WorkspaceModel],
-        visibleNodeCount: Int,
-        animateVisibleEdges _: Bool
+        visibleNodeCount: Int
     ) -> some View {
         let isSelected = selectedNodeIDs.contains(node.id)
         let isConnectionSource = connectionSourceNodeId == node.id
@@ -2186,7 +2370,8 @@ struct WorkspaceCanvasView: View {
             onToggleNote: { performCardButtonAction(node) { toggleNote(for: node) } },
             onDelete: { performCardButtonAction(node) { delete(node) } },
             onTitleChange: { updateNodeTitle(node, to: $0) },
-            onNoteChange: { updateCardNote(node, resource: resource, to: $0) }
+            onNoteChange: { updateCardNote(node, resource: resource, to: $0) },
+            isPaired: isWorkweftBridge
         )
             .frame(width: scaledLayout.contentWidth, height: scaledLayout.contentHeight)
             .scaleEffect(CGFloat(scaledLayout.zoom))
@@ -2199,7 +2384,8 @@ struct WorkspaceCanvasView: View {
                 including: CanvasCardChromeButtonInteractionPolicy.parentDragGestureMask
             )
             .onTapGesture(count: 2) {
-                openResourceCardFromDoubleClick(node, hasResolvedResource: resource != nil)
+                if isWorkweftBridge { presentPairedCard(node) }
+                else { openResourceCardFromDoubleClick(node, hasResolvedResource: resource != nil) }
             }
             .simultaneousGesture(TapGesture(count: 1).onEnded {
                 handleNodeTap(node)
@@ -2209,21 +2395,12 @@ struct WorkspaceCanvasView: View {
 
     @ViewBuilder
     private func edgeStrokeLayer(
-        _ segments: [CanvasEdgeSegment],
+        _ paths: [CanvasPreparedEdgePath],
         animationMinimumInterval: Double?,
         renderRect: CGRect,
-        transientControlPoints: [String: CGPoint],
         screenMetrics: CanvasEdgeWorldScreenMetrics,
         rasterPlan: CanvasWorldRasterPlan
     ) -> some View {
-        let paths = segments.map { segment in
-            CanvasPreparedEdgePath(id: segment.id, path: EdgePathFactory.curve(
-                start: segment.start, end: segment.end,
-                startDirection: segment.startDirection, endDirection: segment.endDirection,
-                control: transientControlPoints[segment.id] ?? segment.control,
-                routePoints: segment.routePoints
-            ))
-        }
         ZStack(alignment: .topLeading) {
             CanvasEdgeStrokeLayer(
                 paths: paths, selectedEdgeIDs: selectedEdgeIDs, theme: glowTheme,
@@ -2362,15 +2539,11 @@ struct WorkspaceCanvasView: View {
         )
     }
 
-    private func worldEdgeRenderRect(for visibleRect: CGRect) -> CGRect {
-        guard visibleRect.width.isFinite,
-              visibleRect.height.isFinite,
-              !visibleRect.isNull,
-              !visibleRect.isInfinite else {
-            return .zero
-        }
-        let strokeGuard = CGFloat(worldScreenMetric(max(32, CanvasNodeMetrics.interactionHitSlop * 2)))
-        return visibleRect.insetBy(dx: -strokeGuard, dy: -strokeGuard)
+    private func worldEdgeRenderRect(for size: CGSize) -> CGRect {
+        guard size.width > 0, size.height > 0 else { return .zero }
+        let guardSize = max(32, CanvasNodeMetrics.interactionHitSlop * 2)
+        let screen = CGRect(origin: .zero, size: size).insetBy(dx: -guardSize, dy: -guardSize)
+        return worldRect(fromLiveScreenRect: screen, id: "edge-raster") ?? .zero
     }
 
     private func worldPoint(fromLiveScreenPoint point: CGPoint) -> CGPoint? {
@@ -2416,20 +2589,15 @@ struct WorkspaceCanvasView: View {
         )
     }
 
-    private func isNodeVisible(_ node: CanvasNodeModel, in visibleRect: CGRect) -> Bool {
-        let rect = worldScreenRect(for: node)
-        let hitSlop = CGFloat(worldScreenMetric(CanvasNodeMetrics.interactionHitSlop))
-        let nodeRect = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
-            .insetBy(dx: -hitSlop, dy: -hitSlop)
-        return visibleRect.intersects(nodeRect)
-    }
-
     private func isEdgeSegmentVisible(_ segment: CanvasEdgeSegment, in visibleRect: CGRect) -> Bool {
-        let points = [segment.start] + segment.routePoints + (segment.control.map { [$0] } ?? []) + [segment.end]
-        guard let first = points.first else { return false }
-        let bounds = points.reduce(CGRect(origin: first, size: .zero)) { partial, point in
-            partial.union(CGRect(origin: point, size: .zero))
+        var bounds = CGRect(origin: segment.start, size: .zero)
+        for point in segment.routePoints {
+            bounds = bounds.union(CGRect(origin: point, size: .zero))
         }
+        if let control = segment.control {
+            bounds = bounds.union(CGRect(origin: control, size: .zero))
+        }
+        bounds = bounds.union(CGRect(origin: segment.end, size: .zero))
         let hitSlop = CGFloat(worldScreenMetric(CanvasNodeMetrics.interactionHitSlop))
         return visibleRect.intersects(bounds.insetBy(dx: -hitSlop, dy: -hitSlop))
     }
@@ -2498,14 +2666,15 @@ struct WorkspaceCanvasView: View {
         CanvasEdgeRouteDefaults.routingClearance
     }
 
-    private func shouldRenderNode(_ node: CanvasNodeModel, in visibleRect: CGRect) -> Bool {
-        isNodeVisible(node, in: visibleRect) ||
-            selectedNodeIDs.contains(node.id) ||
-            nodeDragStart[node.id] != nil ||
-            resizingNodeId == node.id ||
-            transientNodeSizes[node.id] != nil ||
-            transientNodeOffsets[node.id] != nil ||
-            connectionSourceNodeId == node.id
+    private var retainedNodeIDs: Set<String> {
+        var ids = selectedNodeIDs
+        ids.formUnion(editingNodeIDs)
+        ids.formUnion(nodeDragStart.keys)
+        ids.formUnion(transientNodeSizes.keys)
+        ids.formUnion(transientNodeOffsets.keys)
+        if let resizingNodeId { ids.insert(resizingNodeId) }
+        if let connectionSourceNodeId { ids.insert(connectionSourceNodeId) }
+        return ids
     }
 
     private func preservesDetailedRendering(for node: CanvasNodeModel, isActiveNode: Bool) -> Bool {
@@ -2591,6 +2760,16 @@ struct WorkspaceCanvasView: View {
     }
 
     private func backgroundDragStartsOnNode(_ point: CGPoint) -> Bool {
+        if transientNodeSizes.isEmpty, transientNodeOffsets.isEmpty,
+           let world = worldPoint(fromLiveScreenPoint: point) {
+            let hit = CanvasNodeInteractionHitPolicy.backgroundDragTarget(
+                at: CanvasEdgePoint(x: world.x, y: world.y),
+                nodeRects: worldState.snapshot.committedRects,
+                hitSlop: worldScreenMetric(CanvasNodeMetrics.interactionHitSlop)
+            )
+            if case .node = hit { return true }
+            return false
+        }
         let target = CanvasNodeInteractionHitPolicy.backgroundDragTarget(
             at: CanvasEdgePoint(x: Double(point.x), y: Double(point.y)),
             nodeRects: workflowNodes.map(screenHitRect(for:)),
@@ -2611,39 +2790,7 @@ struct WorkspaceCanvasView: View {
     }
 
     private func committedNodeSize(for node: CanvasNodeModel) -> (width: Double, height: Double) {
-        let size: CanvasNodeSize
-        switch node.nodeType {
-        case .groupFrame:
-            size = CanvasNodeSizePolicy.size(
-                kind: node.nodeType.rawValue,
-                storedWidth: node.width,
-                storedHeight: node.height,
-                defaultWidth: CanvasNodeMetrics.frameWidth,
-                defaultHeight: CanvasNodeMetrics.frameHeight,
-                minimumWidth: CanvasNodeMetrics.frameMinWidth,
-                minimumHeight: CanvasNodeMetrics.frameMinHeight
-            )
-        case .note:
-            size = CanvasNodeSizePolicy.size(
-                kind: node.nodeType.rawValue,
-                storedWidth: node.width,
-                storedHeight: node.height,
-                defaultWidth: CanvasNodeMetrics.noteWidth,
-                defaultHeight: CanvasNodeMetrics.noteHeight,
-                minimumWidth: CanvasNodeMetrics.noteMinWidth,
-                minimumHeight: CanvasNodeMetrics.noteMinHeight
-            )
-        case .resource, .snippet:
-            size = CanvasNodeSizePolicy.size(
-                kind: node.nodeType.rawValue,
-                storedWidth: node.width,
-                storedHeight: node.height,
-                defaultWidth: CanvasNodeMetrics.cardWidth,
-                defaultHeight: CanvasNodeMetrics.cardHeight,
-                minimumWidth: CanvasNodeMetrics.cardMinWidth,
-                minimumHeight: CanvasNodeMetrics.cardMinHeight
-            )
-        }
+        let size = CanvasNodeMetrics.committedSize(for: node, isPaired: isWorkweftBridge)
         return (size.width, size.height)
     }
 
@@ -2669,11 +2816,11 @@ struct WorkspaceCanvasView: View {
     }
 
     private func resolvedWorldControlPoint(for edge: CanvasEdgeModel) -> CGPoint? {
-        worldTransientEdgeControlPoints[edge.id] ?? worldScreenControlPoint(for: edge)
+        transientEdgeControlPoints[edge.id].flatMap(worldPoint(fromLiveScreenPoint:)) ?? worldScreenControlPoint(for: edge)
     }
 
     private func worldEdgeControlPoint(for segment: CanvasEdgeSegment) -> CGPoint {
-        worldTransientEdgeControlPoints[segment.id] ?? EdgePathFactory.handlePoint(
+        transientEdgeControlPoints[segment.id].flatMap(worldPoint(fromLiveScreenPoint:)) ?? EdgePathFactory.handlePoint(
             start: segment.start,
             end: segment.end,
             control: segment.control,
@@ -2791,12 +2938,13 @@ struct WorkspaceCanvasView: View {
         edge.style = CanvasEdgeStyleOptions.style(edge.style, controlPointLocked: false)
         edge.updatedAt = .now
         guard saveModelChanges(failurePrefix: "Could not delete link bend") else { return }
-        let undoContext = MainActorUndoContext(context: modelContext)
+        let undoContext = canvasUndoContext
         undoManager?.registerUndo(withTarget: modelContext) { _ in
             MainActor.assumeIsolated {
+                guard undoContext.canApply() else { return }
                 let context = undoContext.context
                 guard let edge = fetchCanvasEdgeForUndo(id: edgeID, in: context) else {
-                    onStatus("Could not undo link bend deletion: link no longer exists")
+                    undoContext.onStatus("Could not undo link bend deletion: link no longer exists")
                     return
                 }
                 edge.controlPointX = oldX
@@ -2804,10 +2952,10 @@ struct WorkspaceCanvasView: View {
                 edge.style = oldStyle
                 edge.updatedAt = .now
                 do {
-                    try context.save()
+                    try undoContext.save()
                 } catch {
                     context.rollback()
-                    onStatus("Could not undo link bend deletion: \(error.localizedDescription)")
+                    undoContext.onStatus("Could not undo link bend deletion: \(error.localizedDescription)")
                 }
             }
         }
@@ -2859,22 +3007,23 @@ struct WorkspaceCanvasView: View {
             edge.controlPointY = canvasPoint.y
             edge.updatedAt = .now
             guard saveModelChanges(failurePrefix: "Could not save link bend") else { return }
-            let undoContext = MainActorUndoContext(context: modelContext)
+            let undoContext = canvasUndoContext
             undoManager?.registerUndo(withTarget: modelContext) { _ in
                 MainActor.assumeIsolated {
+                    guard undoContext.canApply() else { return }
                     let context = undoContext.context
                     guard let edge = fetchCanvasEdgeForUndo(id: edgeID, in: context) else {
-                        onStatus("Could not undo link bend move: link no longer exists")
+                        undoContext.onStatus("Could not undo link bend move: link no longer exists")
                         return
                     }
                     edge.controlPointX = oldX
                     edge.controlPointY = oldY
                     edge.updatedAt = .now
                     do {
-                        try context.save()
+                        try undoContext.save()
                     } catch {
                         context.rollback()
-                        onStatus("Could not undo link bend move: \(error.localizedDescription)")
+                        undoContext.onStatus("Could not undo link bend move: \(error.localizedDescription)")
                     }
                 }
             }
@@ -2888,7 +3037,7 @@ struct WorkspaceCanvasView: View {
             return selectedEdgeIDs.count == 1 ? "1 link selected" : "\(selectedEdgeIDs.count) links selected"
         }
         if selectedNodeIDs.isEmpty {
-            return "Select a card to open, copy, alias, or delete it."
+            return "Click a card or link. Shift-click to select more cards."
         }
         if selectedNodeIDs.count == 1, let node = selectedNode {
             return node.title
@@ -2898,18 +3047,12 @@ struct WorkspaceCanvasView: View {
 
     private var connectionSummary: String {
         if !selectedEdgeIDs.isEmpty {
-            return "Delete removes only the selected link. Drag the blue handle to add or move a free bend."
+            return "Drag the handle to bend the link."
         }
-        if mode == .connect {
-            if let source = connectionSourceNode {
-                return "Connect mode: click the target card for \(source.title)."
-            }
-            return "Connect mode: click the first card, then the target card."
+        if let source = connectionSourceNode {
+            return "Choose a target for \(source.title)."
         }
-        if selectedNodeIDs.count == 2 {
-            return "Connect or delete the single link between these two cards."
-        }
-        return "Use Connect mode, select two cards, or click a line."
+        return "Choose the source card, then a target."
     }
 
     private var selectedNode: CanvasNodeModel? {
@@ -2922,18 +3065,11 @@ struct WorkspaceCanvasView: View {
     }
 
     private var hasMutableCanvasNodes: Bool {
-        !CanvasLockedNodeMutationPolicy.mutableNodeIDs(
-            from: Set(workflowNodes.map(\.id)),
-            lockedNodeIDs: lockedNodeIDs
-        ).isEmpty
+        workflowNodes.contains { !$0.locked }
     }
 
     private var selectedNodeIDsContainLockedNode: Bool {
-        !selectedNodeIDs.isEmpty &&
-            !CanvasLockedNodeMutationPolicy.canMutateSelection(
-                selectedNodeIDs: selectedNodeIDs,
-                lockedNodeIDs: lockedNodeIDs
-            )
+        selectedNodeIDs.contains { workflowNodeById[$0]?.locked == true }
     }
 
     private var connectionSourceNode: CanvasNodeModel? {
@@ -2944,21 +3080,6 @@ struct WorkspaceCanvasView: View {
     private var selectedResource: ResourcePinModel? {
         guard let node = selectedNode, node.objectType == "resourcePin", let objectId = node.objectId else { return nil }
         return resourcesById[objectId]
-    }
-
-    private var selectedSnippet: SnippetModel? {
-        guard let node = selectedNode, node.objectType == "snippet", let objectId = node.objectId else { return nil }
-        return snippetsById[objectId]
-    }
-
-    private var selectedWorkspace: WorkspaceModel? {
-        guard let node = selectedNode else { return nil }
-        return workspace(for: node)
-    }
-
-    private var selectedWebURL: URL? {
-        guard let node = selectedNode else { return nil }
-        return webURL(for: node)
     }
 
     private func resource(for node: CanvasNodeModel) -> ResourcePinModel? {
@@ -3126,10 +3247,11 @@ struct WorkspaceCanvasView: View {
     }
 
     private func nodeDragDelta(for value: DragGesture.Value) -> CGSize {
-        CanvasNodeDragDeltaPolicy.canvasDelta(
+        let delta = CanvasNodeDragDeltaPolicy.canvasDelta(
             screenTranslation: value.translation,
             zoom: zoom
         )
+        return editBounds.translation(delta, starts: nodeDragStart)
     }
 
     private func commitNodeDrag(delta: CGSize) {
@@ -3139,11 +3261,15 @@ struct WorkspaceCanvasView: View {
         defer {
             resetNodeDragState(movedIDs: movedIDs)
         }
-        guard !dragStart.isEmpty else { return }
+        guard !dragStart.isEmpty, canBeginCanvasChange() else { return }
 
         let deltaX = Double(delta.width)
         let deltaY = Double(delta.height)
-        let liveNodesById = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let liveNodesById = workflowNodeById
+        guard movedIDs.allSatisfy({ liveNodesById[$0]?.locked == false }) else {
+            onStatus("A card was locked or removed. Move the cards again.")
+            return
+        }
         let movedRects = CanvasFrameGeometry.movedRects(
             snapshots.values.map(\.rect),
             movedIDs: movedIDs,
@@ -3164,8 +3290,8 @@ struct WorkspaceCanvasView: View {
         )
         for position in committedPositions {
             guard let movedNode = liveNodesById[position.id] else { continue }
-            movedNode.x = position.x
-            movedNode.y = position.y
+            movedNode.x = editBounds.position(position.x)
+            movedNode.y = editBounds.position(position.y)
             movedNode.updatedAt = now
         }
 
@@ -3185,63 +3311,41 @@ struct WorkspaceCanvasView: View {
         )
 
         do {
-            try modelContext.save()
-            registerNodePositionUndo(dragStart, edgeControlPointSnapshots: movedControlPointStarts)
+            let repairing = isWorkweftBridge && dragStart.values.contains {
+                !WorkweftCanvasLimits.position.contains($0.x) || !WorkweftCanvasLimits.position.contains($0.y)
+            }
+            if let warning = try CanvasBridgeEditing.save(canvas, context: modelContext, allowingRepair: repairing) {
+                onStatus(warning)
+            }
+            let changes = CanvasLayoutChanges(nodes: dragStart, bends: movedControlPointStarts)
+            registerNodePositionUndo(changes, action: dragStart.count == 1 ? "Move Card" : "Move Cards")
         } catch {
             modelContext.rollback()
             onStatus("Could not save canvas move: \(error.localizedDescription)")
         }
     }
 
-    private func registerNodePositionUndo(
-        _ dragStart: [String: CanvasNodeDragStart],
-        edgeControlPointSnapshots: [CanvasEdgeControlPointSnapshot]
-    ) {
-        let nodeStarts = dragStart.filter { id, _ in
-            workflowNodeById[id] != nil
-        }
-        let edgeSnapshots = edgeControlPointSnapshots.filter { snapshot in
-            visibleEdges.contains(where: { $0.id == snapshot.id })
-        }
-        guard !nodeStarts.isEmpty || !edgeSnapshots.isEmpty else { return }
-
-        let undoContext = MainActorUndoContext(context: modelContext)
+    private func registerNodePositionUndo(_ changes: CanvasLayoutChanges, action: String) {
+        guard !changes.isEmpty else { return }
+        let canvasID = canvas.id
+        let undoContext = canvasUndoContext
         undoManager?.registerUndo(withTarget: modelContext) { _ in
             MainActor.assumeIsolated {
+                guard undoContext.canApply() else { return }
                 let context = undoContext.context
-                var missingNodeCount = 0
-                var missingEdgeCount = 0
-                for (id, start) in nodeStarts {
-                    guard let node = fetchCanvasNodeForUndo(id: id, in: context) else {
-                        missingNodeCount += 1
-                        continue
-                    }
-                    node.x = start.x
-                    node.y = start.y
-                    node.parentNodeId = start.parentNodeId
-                    node.updatedAt = .now
-                }
-                for snapshot in edgeSnapshots {
-                    guard let edge = fetchCanvasEdgeForUndo(id: snapshot.id, in: context) else {
-                        missingEdgeCount += 1
-                        continue
-                    }
-                    edge.controlPointX = snapshot.x
-                    edge.controlPointY = snapshot.y
-                    edge.updatedAt = .now
-                }
                 do {
-                    try context.save()
-                    if missingNodeCount > 0 || missingEdgeCount > 0 {
-                        onStatus("Undo restored available items; \(missingNodeCount) cards and \(missingEdgeCount) links no longer exist.")
+                    let missing = try changes.restore(in: context, canvasID: canvasID)
+                    try undoContext.save()
+                    if missing.missingNodes > 0 || missing.missingBends > 0 {
+                        undoContext.onStatus("Undo restored available items. \(missing.missingNodes) cards are missing or locked and \(missing.missingBends) links are missing.")
                     }
                 } catch {
                     context.rollback()
-                    onStatus("Could not undo canvas move: \(error.localizedDescription)")
+                    undoContext.onStatus("Could not undo canvas move: \(error.localizedDescription)")
                 }
             }
         }
-        undoManager?.setActionName(nodeStarts.count == 1 ? "Move Card" : "Move Cards")
+        undoManager?.setActionName(action)
     }
 
     private func edgeControlPointSnapshots(in frames: [CanvasFrameRect]) -> [CanvasEdgeControlPointSnapshot] {
@@ -3295,7 +3399,7 @@ struct WorkspaceCanvasView: View {
         now: Date
     ) {
         guard !snapshots.isEmpty, deltaX != 0 || deltaY != 0 else { return }
-        let edgeByID = Dictionary(visibleEdges.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let edgeByID = worldState.snapshot.edgeById
         for snapshot in snapshots {
             guard let edge = edgeByID[snapshot.id] else {
                 continue
@@ -3385,7 +3489,7 @@ struct WorkspaceCanvasView: View {
             height: Double(startSize.height)
         )
         let minimumSize = minimumSize(for: node.nodeType)
-        let resized = CanvasNodeResizeCommitPolicy.resizedFrame(
+        let requested = CanvasNodeResizeCommitPolicy.resizedFrame(
             startFrame: startFrame,
             screenDeltaWidth: Double(screenTranslation.width),
             screenDeltaHeight: Double(screenTranslation.height),
@@ -3394,6 +3498,7 @@ struct WorkspaceCanvasView: View {
             minimumHeight: minimumSize.height
         )
 
+        let resized = editBounds.size(width: requested.width, height: requested.height)
         if commit {
             let nodeID = node.id
             let oldWidth = node.width
@@ -3404,7 +3509,7 @@ struct WorkspaceCanvasView: View {
                 newWidth: resized.width,
                 newHeight: resized.height
             )
-            guard didChangeSize else {
+            guard didChangeSize, canBeginCanvasChange() else {
                 transientNodeSizes[node.id] = nil
                 resizeStartSizes[node.id] = nil
                 resizingNodeId = nil
@@ -3419,28 +3524,30 @@ struct WorkspaceCanvasView: View {
             selectedNodeIDs = [node.id]
             selectedEdgeIDs = []
             do {
-                try modelContext.save()
-                let undoContext = MainActorUndoContext(context: modelContext)
+                let repairing = !WorkweftCanvasLimits.width.contains(oldWidth) || !WorkweftCanvasLimits.height.contains(oldHeight)
+                let warning = try CanvasBridgeEditing.save(canvas, context: modelContext, allowingRepair: repairing)
+                let undoContext = canvasUndoContext
                 undoManager?.registerUndo(withTarget: modelContext) { _ in
                     MainActor.assumeIsolated {
+                        guard undoContext.canApply() else { return }
                         let context = undoContext.context
-                        guard let node = fetchCanvasNodeForUndo(id: nodeID, in: context) else {
-                            onStatus("Could not undo card resize: card no longer exists")
+                        guard let node = fetchCanvasNodeForUndo(id: nodeID, in: context), !node.locked else {
+                            undoContext.onStatus("Could not undo card resize: card is missing or locked.")
                             return
                         }
                         node.width = oldWidth
                         node.height = oldHeight
                         node.updatedAt = .now
                         do {
-                            try context.save()
+                            try undoContext.save()
                         } catch {
                             context.rollback()
-                            onStatus("Could not undo card resize: \(error.localizedDescription)")
+                            undoContext.onStatus("Could not undo card resize: \(error.localizedDescription)")
                         }
                     }
                 }
                 undoManager?.setActionName("Resize Card")
-                onStatus(node.nodeType == .groupFrame ? "Resized organization frame" : "Resized card")
+                onStatus(warning ?? (node.nodeType == .groupFrame ? "Resized organization frame" : "Resized card"))
             } catch {
                 modelContext.rollback()
                 onStatus("Could not save card size: \(error.localizedDescription)")
@@ -3451,6 +3558,7 @@ struct WorkspaceCanvasView: View {
     }
 
     private func minimumSize(for nodeType: CanvasNodeKind) -> (width: Double, height: Double) {
+        if isWorkweftBridge { return (WorkweftCanvasLimits.width.lowerBound, WorkweftCanvasLimits.height.lowerBound) }
         switch nodeType {
         case .groupFrame:
             return (CanvasNodeMetrics.frameMinWidth, CanvasNodeMetrics.frameMinHeight)
@@ -3490,13 +3598,13 @@ struct WorkspaceCanvasView: View {
                     selectionRect = nil
                     onStatus("Selected \(selectedNodeIDs.count) cards")
                 } else if let commit = CanvasBackgroundPanCommitPolicy.commit(
-                    viewportX: canvas.viewportX,
-                    viewportY: canvas.viewportY,
+                    viewportX: baseViewportX,
+                    viewportY: baseViewportY,
                     transientOffset: transientViewportOffset,
                     startsOnNode: false
                 ) {
                     persistCanvasViewport(
-                        zoom: canvas.zoom,
+                        zoom: baseZoom,
                         viewportX: commit.viewportX,
                         viewportY: commit.viewportY,
                         failurePrefix: "Could not save canvas position"
@@ -3542,7 +3650,8 @@ struct WorkspaceCanvasView: View {
                 tappingNodeID: node.id,
                 selectedNodeIDs: selectedNodeIDs,
                 selectedEdgeIDs: selectedEdgeIDs,
-                connectionSourceNodeID: connectionSourceNodeId
+                connectionSourceNodeID: connectionSourceNodeId,
+                extendingSelection: NSEvent.modifierFlags.contains(.shift)
             )
             selectedNodeIDs = result.selectedNodeIDs
             selectedEdgeIDs = result.selectedEdgeIDs
@@ -3604,22 +3713,33 @@ struct WorkspaceCanvasView: View {
         fitViewport(to: selectedNodes, status: "Fit selected cards")
     }
 
-    private func fitViewport(to nodes: [CanvasNodeModel], status: String) {
-        flushPendingScrollZoomCommit()
+    private func fitViewport(to nodes: [CanvasNodeModel], status: String, temporary: Bool = false) {
+        if !temporary { flushPendingScrollZoomCommit() }
         guard let bounds = canvasBounds(for: nodes),
               let fit = CanvasViewportFitPolicy.fit(
                 bounds: bounds,
                 viewportWidth: Double(canvasSurfaceSize.width),
                 viewportHeight: Double(canvasSurfaceSize.height),
                 padding: CanvasNodeMetrics.viewportFitPadding,
-                minimumZoom: CanvasNodeMetrics.zoomMinimum,
-                maximumZoom: CanvasNodeMetrics.zoomMaximum
+                minimumZoom: editBounds.zoom.lowerBound,
+                maximumZoom: temporary
+                    ? editBounds.maximumCenteredZoom(for: bounds, surface: canvasSurfaceSize)
+                    : editBounds.zoom.upperBound
               ) else {
             onStatus("Nothing to fit")
             return
         }
         transientZoom = nil
         transientZoomViewportOffset = .zero
+        if temporary {
+            interactionFrameDriver.cancelViewportUpdates()
+            transientViewportOffset = .zero
+            zoomStart = nil
+            magnifyAnchor = nil
+            navigationViewport = fit
+            onStatus(status)
+            return
+        }
         persistCanvasViewport(
             zoom: fit.zoom,
             viewportX: fit.viewportX,
@@ -3647,14 +3767,12 @@ struct WorkspaceCanvasView: View {
 
     private func setZoom(_ value: Double) {
         flushPendingScrollZoomCommit()
-        transientZoom = nil
-        transientZoomViewportOffset = .zero
-        persistCanvasViewport(
-            zoom: value,
-            viewportX: canvas.viewportX,
-            viewportY: canvas.viewportY,
-            failurePrefix: "Could not save canvas zoom"
-        )
+        guard zoomStart == nil, transientViewportOffset == .zero,
+              let commit = CanvasViewportPersistencePolicy.centeredZoom(
+                to: value, from: effectiveZoom, viewportX: effectiveViewportX,
+                viewportY: effectiveViewportY, surface: canvasSurfaceSize, zoomRange: editBounds.zoom
+              ), navigationViewport != nil || commit.zoom != canvas.zoom else { return }
+        persistCanvasViewport(commit, failurePrefix: "Could not save canvas zoom")
     }
 
     private func updateMagnification(_ value: MagnifyGesture.Value, screenAnchor: CGPoint) {
@@ -3680,13 +3798,13 @@ struct WorkspaceCanvasView: View {
                 screenY: Double(screenAnchor.y),
                 anchorCanvasX: magnifyAnchor.x,
                 anchorCanvasY: magnifyAnchor.y,
-                minimumZoom: CanvasNodeMetrics.zoomMinimum,
-                maximumZoom: CanvasNodeMetrics.zoomMaximum
+                minimumZoom: editBounds.zoom.lowerBound,
+                maximumZoom: editBounds.zoom.upperBound
             )
             transientZoom = update.zoom
             transientZoomViewportOffset = CGSize(
-                width: update.viewportX - canvas.viewportX,
-                height: update.viewportY - canvas.viewportY
+                width: update.viewportX - baseViewportX,
+                height: update.viewportY - baseViewportY
             )
         }
     }
@@ -3696,8 +3814,8 @@ struct WorkspaceCanvasView: View {
         let newZoom = CanvasScrollZoomRuntimePolicy.zoom(
             forScrollDeltaY: deltaY,
             current: oldZoom,
-            minimum: CanvasNodeMetrics.zoomMinimum,
-            maximum: CanvasNodeMetrics.zoomMaximum,
+            minimum: editBounds.zoom.lowerBound,
+            maximum: editBounds.zoom.upperBound,
             directionRawValue: scrollZoomDirectionRaw
         )
         guard abs(newZoom - oldZoom) > 0.0001 else { return }
@@ -3719,8 +3837,8 @@ struct WorkspaceCanvasView: View {
 
         transientZoom = newZoom
         transientZoomViewportOffset = CGSize(
-            width: viewport.x - canvas.viewportX,
-            height: viewport.y - canvas.viewportY
+            width: viewport.x - baseViewportX,
+            height: viewport.y - baseViewportY
         )
         scheduleScrollZoomCommit()
     }
@@ -3742,24 +3860,24 @@ struct WorkspaceCanvasView: View {
             self.transientZoom = nil
             transientZoomViewportOffset = .zero
         }
-        let viewportX = canvas.viewportX + Double(transientZoomViewportOffset.width)
-        let viewportY = canvas.viewportY + Double(transientZoomViewportOffset.height)
+        let viewportX = baseViewportX + Double(transientZoomViewportOffset.width)
+        let viewportY = baseViewportY + Double(transientZoomViewportOffset.height)
         guard let commit = CanvasViewportPersistencePolicy.commit(
             zoom: transientZoom,
             viewportX: viewportX,
             viewportY: viewportY,
-            minimumZoom: CanvasNodeMetrics.zoomMinimum,
-            maximumZoom: CanvasNodeMetrics.zoomMaximum
+            minimumZoom: editBounds.zoom.lowerBound,
+            maximumZoom: editBounds.zoom.upperBound
         ) else {
             onStatus("Could not save canvas zoom: ignored invalid canvas viewport")
             return
         }
-        let currentViewportIsFinite = canvas.zoom.isFinite && canvas.viewportX.isFinite && canvas.viewportY.isFinite
+        let currentViewportIsFinite = baseZoom.isFinite && baseViewportX.isFinite && baseViewportY.isFinite
         let shouldPersist =
             !currentViewportIsFinite ||
-            abs(commit.zoom - canvas.zoom) >= CanvasNodeMetrics.scrollZoomCommitZoomEpsilon ||
-            abs(commit.viewportX - canvas.viewportX) >= CanvasNodeMetrics.scrollZoomCommitViewportEpsilon ||
-            abs(commit.viewportY - canvas.viewportY) >= CanvasNodeMetrics.scrollZoomCommitViewportEpsilon
+            abs(commit.zoom - baseZoom) >= CanvasNodeMetrics.scrollZoomCommitZoomEpsilon ||
+            abs(commit.viewportX - baseViewportX) >= CanvasNodeMetrics.scrollZoomCommitViewportEpsilon ||
+            abs(commit.viewportY - baseViewportY) >= CanvasNodeMetrics.scrollZoomCommitViewportEpsilon
         guard shouldPersist else { return }
         persistCanvasViewport(commit, failurePrefix: "Could not save canvas zoom")
     }
@@ -3786,6 +3904,7 @@ struct WorkspaceCanvasView: View {
 
     private func open(_ node: CanvasNodeModel) {
         selectedEdgeIDs = []
+        if isWorkweftBridge { presentPairedCard(node); return }
         if let workspace = workspace(for: node) {
             selectedNodeIDs = [node.id]
             onOpenWorkspace(workspace.id)
@@ -3850,6 +3969,7 @@ struct WorkspaceCanvasView: View {
         }
         selectedNodeIDs = [node.id]
         selectedEdgeIDs = []
+        if isWorkweftBridge { presentPairedCard(node); return }
         if let resource = resource(for: node) {
             onInspect(.resource(resource.id))
             onStatus("Showing info for \(resource.displayName)")
@@ -3860,6 +3980,14 @@ struct WorkspaceCanvasView: View {
             onInspect(.node(node.id))
             onStatus("Showing info for \(node.title)")
         }
+    }
+
+    private func presentPairedCard(_ node: CanvasNodeModel) {
+        guard isEnabled, isWorkweftBridge, node.canvasId == canvas.id else { return }
+        flushPendingScrollZoomCommit()
+        selectedNodeIDs = [node.id]
+        selectedEdgeIDs = []
+        pairedDraft = PairedCardDraft(node)
     }
 
     private func copyNodePayload(_ node: CanvasNodeModel) {
@@ -3920,6 +4048,7 @@ struct WorkspaceCanvasView: View {
     }
 
     private func updateNodeTitle(_ node: CanvasNodeModel, to title: String) {
+        guard !isWorkweftBridge, !node.locked else { return }
         guard !CanvasNoteCardEditingPolicy.isLinkedReference(objectType: node.objectType) else { return }
         guard node.nodeType == .note || node.nodeType == .groupFrame else { return }
         guard node.title != title else { return }
@@ -3929,17 +4058,23 @@ struct WorkspaceCanvasView: View {
     }
 
     private func updateNodeBody(_ node: CanvasNodeModel, to body: String) {
+        guard !isWorkweftBridge, !node.locked else { return }
+        guard node.modelContext != nil, !node.isDeleted else { return }
         guard !CanvasNoteCardEditingPolicy.isLinkedReference(objectType: node.objectType) else { return }
         guard node.body != body else { return }
         node.body = body
         node.updatedAt = .now
-        scheduleNodeTextCommit(for: node.id)
+        // The native editor already coalesces keystrokes and flushes on blur.
+        saveModelChanges(failurePrefix: "Could not save frame note")
     }
 
     private func updateCardNote(_ node: CanvasNodeModel, resource: ResourcePinModel?, to body: String) {
+        guard !isWorkweftBridge, !node.locked else { return }
+        guard node.modelContext != nil, !node.isDeleted else { return }
+        if let resource, resource.isDeleted || resource.modelContext == nil { return }
         guard !CanvasNoteCardEditingPolicy.isLinkedReference(objectType: node.objectType) else { return }
         guard CanvasResourceCardNotePolicy.applyNoteChange(body, node: node, resource: resource) else { return }
-        scheduleNodeTextCommit(for: node.id)
+        saveModelChanges(failurePrefix: "Could not save card text")
     }
 
     private func scheduleNodeTextCommit(for nodeId: String) {
@@ -3962,13 +4097,10 @@ struct WorkspaceCanvasView: View {
     }
 
     private func updateNodeColor(_ node: CanvasNodeModel, to rawValue: String) {
-        let normalized = CanvasNodeColorStyle(rawValue: rawValue)?.normalizedRawValue ?? ""
-        guard node.accentColorRaw != normalized else { return }
-        node.accentColorRaw = normalized
-        node.updatedAt = .now
+        guard CanvasLockedNodeMutationPolicy.applyColor(rawValue, to: node) else { return }
         saveModelChanges(
             failurePrefix: "Could not save card color",
-            successStatus: normalized.isEmpty ? "Reset card color" : "Updated card color"
+            successStatus: node.accentColorRaw.isEmpty ? "Reset card color" : "Updated card color"
         )
     }
 
@@ -4102,14 +4234,18 @@ struct WorkspaceCanvasView: View {
     private func addFrameNode() {
         let point = nextNodePosition()
         let node = CanvasNodeModel(canvasId: canvas.id, title: "Organization Frame", body: "Describe this part of the workflow.", nodeType: .groupFrame, x: point.x, y: point.y, width: CanvasNodeMetrics.frameWidth, height: CanvasNodeMetrics.frameHeight, collapsed: false, zIndex: -10)
-        modelContext.insert(node)
-        if saveModelChanges(failurePrefix: "Could not add organization frame", successStatus: "Added organization frame") {
+        do {
+            try CanvasBridgeEditing.insert(node, canvas: canvas, context: modelContext)
             selectedNodeIDs = [node.id]
             selectedEdgeIDs = []
+            onStatus("Added organization frame")
+        } catch {
+            onStatus("Could not add frame. \(error.localizedDescription)")
         }
     }
 
     private func importDroppedResources(_ urls: [URL], at dropLocation: CGPoint) {
+        guard workspaceWindowScopeController.boundCanvas == canvasScope else { return }
         guard !isWorkweftBridge else {
             onStatus("Add linked cards in Workweft, then preview and apply a bridge package.")
             return
@@ -4208,7 +4344,7 @@ struct WorkspaceCanvasView: View {
     }
 
     private func createEdge(from sourceId: String, to targetId: String) -> Bool {
-        guard sourceId != targetId else { return false }
+        guard sourceId != targetId, canBeginCanvasChange() else { return false }
         let nodeIDs = Set(workflowNodes.map(\.id))
         guard nodeIDs.contains(sourceId), nodeIDs.contains(targetId) else {
             onStatus("Cannot connect missing card")
@@ -4222,14 +4358,15 @@ struct WorkspaceCanvasView: View {
             onStatus("Cards are already connected in that direction")
             return false
         }
-        let edge = CanvasEdgeModel(canvasId: canvas.id, sourceNodeId: sourceId, targetNodeId: targetId, targetArrowRaw: "arrow", animated: shouldAnimateGlow, animationThemeRaw: canvas.linkAnimationThemeRaw)
-        modelContext.insert(edge)
+        // Temporary rendering limits (including Reduce Motion) must not become
+        // permanent properties of a link when it is saved or exported.
+        let edge = CanvasEdgeModel(canvasId: canvas.id, sourceNodeId: sourceId, targetNodeId: targetId,
+            targetArrowRaw: "arrow", animated: glowTheme != .off, animationThemeRaw: canvas.linkAnimationThemeRaw)
         do {
-            try modelContext.save()
+            try CanvasBridgeEditing.insert(edge, canvas: canvas, context: modelContext)
             onStatus("Connected cards with arrow")
             return true
         } catch {
-            modelContext.rollback()
             onStatus(error.localizedDescription)
             return false
         }
@@ -4271,12 +4408,13 @@ struct WorkspaceCanvasView: View {
 
         do {
             try modelContext.save()
-            let undoContext = MainActorUndoContext(context: modelContext)
+            let undoContext = canvasUndoContext
             undoManager?.registerUndo(withTarget: modelContext) { _ in
                 MainActor.assumeIsolated {
+                    guard undoContext.canApply() else { return }
                     let context = undoContext.context
                     guard let edge = fetchCanvasEdgeForUndo(id: edgeID, in: context) else {
-                        onStatus("Could not undo link reversal: link no longer exists")
+                        undoContext.onStatus("Could not undo link reversal: link no longer exists")
                         return
                     }
                     edge.sourceNodeId = previousSource
@@ -4285,10 +4423,10 @@ struct WorkspaceCanvasView: View {
                     edge.targetArrowRaw = previousTargetArrow
                     edge.updatedAt = .now
                     do {
-                        try context.save()
+                        try undoContext.save()
                     } catch {
                         context.rollback()
-                        onStatus("Could not undo link reversal: \(error.localizedDescription)")
+                        undoContext.onStatus("Could not undo link reversal: \(error.localizedDescription)")
                     }
                 }
             }
@@ -4324,7 +4462,7 @@ struct WorkspaceCanvasView: View {
             let size = nodeSize(for: node)
             return CanvasLayoutNode(id: node.id, x: node.x, y: node.y, width: size.width, height: size.height)
         }
-        if apply(CanvasLayoutEngine.alignLeft(layout)) {
+        if apply(CanvasLayoutEngine.alignLeft(layout), action: "Align Left") {
             onStatus("Aligned left")
         }
     }
@@ -4339,7 +4477,7 @@ struct WorkspaceCanvasView: View {
             let size = nodeSize(for: node)
             return CanvasLayoutNode(id: node.id, x: node.x, y: node.y, width: size.width, height: size.height)
         }
-        if apply(CanvasLayoutEngine.alignTop(layout)) {
+        if apply(CanvasLayoutEngine.alignTop(layout), action: "Align Top") {
             onStatus("Aligned top")
         }
     }
@@ -4360,39 +4498,28 @@ struct WorkspaceCanvasView: View {
             lockedIDs: lockedNodeIDs,
             edges: layoutEdges
         )
-        let starts = Dictionary(workflowNodes.map { ($0.id, CanvasNodeDragStart(x: $0.x, y: $0.y, parentNodeId: $0.parentNodeId)) }, uniquingKeysWith: { first, _ in first })
-        let positions = Dictionary(arranged.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var edgeStarts: [CanvasEdgeControlPointSnapshot] = []
-        for edge in visibleEdges {
-            guard let x = edge.controlPointX, let y = edge.controlPointY,
-                  let a = starts[edge.sourceNodeId], let b = starts[edge.targetNodeId],
-                  let newA = positions[edge.sourceNodeId], let newB = positions[edge.targetNodeId] else { continue }
-            let dx = newA.x - a.x, dy = newA.y - a.y
-            if abs(dx - (newB.x - b.x)) < 0.0001 && abs(dy - (newB.y - b.y)) < 0.0001 {
-                edgeStarts.append(CanvasEdgeControlPointSnapshot(id: edge.id, x: x, y: y))
-                edge.controlPointX = x + dx
-                edge.controlPointY = y + dy
-            }
-        }
-        if apply(arranged) {
-            registerNodePositionUndo(starts, edgeControlPointSnapshots: edgeStarts)
-            fitAllNodes()
-            onStatus("Auto arranged canvas")
+        if apply(arranged, action: "Auto Arrange", moveSharedBends: true) {
+            fitViewport(to: workflowNodes, status: "Auto arranged canvas")
         }
     }
 
-    private func apply(_ layout: [CanvasLayoutNode]) -> Bool {
-        for item in layout {
-            guard let node = workflowNodeById[item.id] else { continue }
-            guard CanvasLockedNodeMutationPolicy.canMutateNode(isLocked: node.locked) else { continue }
-            node.x = item.x
-            node.y = item.y
-            node.updatedAt = .now
+    private func apply(_ layout: [CanvasLayoutNode], action: String, moveSharedBends: Bool = false) -> Bool {
+        guard canBeginCanvasChange() else { return false }
+        if isWorkweftBridge, layout.contains(where: {
+            !WorkweftCanvasLimits.position.contains($0.x) || !WorkweftCanvasLimits.position.contains($0.y)
+        }) {
+            onStatus("This layout would exceed the Workweft canvas bounds. The cards were left in place.")
+            return false
         }
-        return saveModelChanges(failurePrefix: "Could not save canvas layout")
+        let changes = CanvasLayoutChanges.apply(layout, to: worldState.snapshot, moveSharedBends: moveSharedBends)
+        guard !changes.isEmpty else { return true }
+        guard saveModelChanges(failurePrefix: "Could not save canvas layout", validateGraph: true) else { return false }
+        registerNodePositionUndo(changes, action: action)
+        return true
     }
 
     private func toggleNote(for node: CanvasNodeModel) {
+        guard !node.locked else { return }
         node.collapsed.toggle()
         node.updatedAt = .now
         saveModelChanges(failurePrefix: "Could not save note state")
@@ -4410,6 +4537,7 @@ struct WorkspaceCanvasView: View {
 
     private func deleteSelectedNodes() {
         flushPendingNodeTextCommits()
+        guard canBeginCanvasChange() else { return }
         let ids = selectedNodeIDs
         guard !ids.isEmpty else { return }
         guard !selectedNodeIDsContainLockedNode else {
@@ -4433,7 +4561,8 @@ struct WorkspaceCanvasView: View {
         let nodeSnapshots = removedNodes.map(CanvasNodeDeletionSnapshot.init)
         let edgeSnapshots = removedEdges.map(CanvasEdgeDeletionSnapshot.init)
 
-        for child in workflowNodes where childParentSnapshots.contains(where: { $0.id == child.id }) {
+        for item in childParentSnapshots {
+            guard let child = workflowNodeById[item.id] else { continue }
             child.parentNodeId = nil
             child.updatedAt = .now
         }
@@ -4445,7 +4574,8 @@ struct WorkspaceCanvasView: View {
         }
         if saveModelChanges(
             failurePrefix: "Could not delete cards",
-            successStatus: "Deleted \(ids.count) card\(ids.count == 1 ? "" : "s")"
+            successStatus: "Deleted \(ids.count) card\(ids.count == 1 ? "" : "s")",
+            validateGraph: true, allowingRepair: true
         ) {
             registerCanvasNodeDeletionUndo(
                 nodes: nodeSnapshots,
@@ -4460,6 +4590,7 @@ struct WorkspaceCanvasView: View {
 
     private func deleteSelectedConnections() {
         flushPendingNodeTextCommits()
+        guard canBeginCanvasChange() else { return }
         let endpointRecords = visibleEdges.map {
             CanvasEdgeEndpointRecord(id: $0.id, sourceNodeId: $0.sourceNodeId, targetNodeId: $0.targetNodeId)
         }
@@ -4483,7 +4614,8 @@ struct WorkspaceCanvasView: View {
         }
         if saveModelChanges(
             failurePrefix: "Could not delete links",
-            successStatus: "Deleted \(removedEdges.count) link\(removedEdges.count == 1 ? "" : "s")"
+            successStatus: "Deleted \(removedEdges.count) link\(removedEdges.count == 1 ? "" : "s")",
+            validateGraph: true, allowingRepair: true
         ) {
             registerCanvasEdgeDeletionUndo(edgeSnapshots)
             selectedEdgeIDs.subtract(idsToDelete)
@@ -4504,9 +4636,10 @@ struct WorkspaceCanvasView: View {
         let nodeSnapshotsByID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
         let edgeSnapshotsByID = Dictionary(uniqueKeysWithValues: edges.map { ($0.id, $0) })
         let childParentSnapshotsByID = Dictionary(uniqueKeysWithValues: childParents.map { ($0.id, $0) })
-        let undoContext = MainActorUndoContext(context: modelContext)
+        let undoContext = canvasUndoContext
         undoManager?.registerUndo(withTarget: modelContext) { _ in
             MainActor.assumeIsolated {
+                guard undoContext.canApply() else { return }
                 let context = undoContext.context
                 for step in restorePlan.steps {
                     switch step {
@@ -4526,11 +4659,11 @@ struct WorkspaceCanvasView: View {
                     }
                 }
                 do {
-                    try context.save()
-                    onStatus(restorePlan.successStatus)
+                    try undoContext.save()
+                    undoContext.onStatus(restorePlan.successStatus)
                 } catch {
                     context.rollback()
-                    onStatus("Could not undo card deletion: \(error.localizedDescription)")
+                    undoContext.onStatus("Could not undo card deletion: \(error.localizedDescription)")
                 }
             }
         }
@@ -4541,9 +4674,10 @@ struct WorkspaceCanvasView: View {
         guard !edges.isEmpty else { return }
         let restorePlan = CanvasEdgeDeletionUndoPolicy.restorePlan(edges: edges.map { $0.restoreRecord() })
         let edgeSnapshotsByID = Dictionary(uniqueKeysWithValues: edges.map { ($0.id, $0) })
-        let undoContext = MainActorUndoContext(context: modelContext)
+        let undoContext = canvasUndoContext
         undoManager?.registerUndo(withTarget: modelContext) { _ in
             MainActor.assumeIsolated {
+                guard undoContext.canApply() else { return }
                 let context = undoContext.context
                 for step in restorePlan.steps {
                     switch step {
@@ -4556,11 +4690,11 @@ struct WorkspaceCanvasView: View {
                     }
                 }
                 do {
-                    try context.save()
-                    onStatus(restorePlan.successStatus)
+                    try undoContext.save()
+                    undoContext.onStatus(restorePlan.successStatus)
                 } catch {
                     context.rollback()
-                    onStatus("Could not undo link deletion: \(error.localizedDescription)")
+                    undoContext.onStatus("Could not undo link deletion: \(error.localizedDescription)")
                 }
             }
         }
@@ -4568,6 +4702,7 @@ struct WorkspaceCanvasView: View {
     }
 
     private func handleDeleteCommand() {
+        guard editingNodeIDs.isEmpty else { return }
         if !selectedEdgeIDs.isEmpty {
             deleteSelectedConnections()
             return
@@ -4722,6 +4857,21 @@ struct WorkspaceCanvasView: View {
 }
 
 private extension CanvasNodeColorStyle {
+    /// Compare light and dark ink against the estimated composite fill.
+    /// Transparent cards follow the canvas appearance. A custom fill does
+    /// not alter the window's appearance or the user's stored color.
+    func contentScheme(over surface: ColorScheme) -> ColorScheme {
+        let background = surface == .dark ? 0.12 : 1.0
+        func linear(_ channel: Double) -> Double {
+            let value = channel * opacity + background * (1 - opacity)
+            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let luminance = 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        let blackContrast = (luminance + 0.05) / 0.05
+        let whiteContrast = 1.05 / (luminance + 0.05)
+        return blackContrast >= whiteContrast ? .light : .dark
+    }
+
     var cardFill: Color {
         Color(red: red, green: green, blue: blue).opacity(opacity)
     }
@@ -4741,7 +4891,7 @@ private extension CanvasNodeColorStyle {
     }
 }
 
-private struct CanvasCardColorEditor: View {
+struct CanvasCardColorEditor: View {
     let styleRaw: String
     let onStyleChange: (String) -> Void
     @State private var pickerColor = Color.accentColor
@@ -4777,8 +4927,9 @@ private struct CanvasCardColorEditor: View {
                 .buttonStyle(.borderless)
             }
 
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 6), spacing: 8) {
+            HStack(spacing: 4) {
                 ForEach(CanvasNodeColorPreset.common) { preset in
+                    let selected = styleRaw == preset.style.normalizedRawValue
                     Button {
                         apply(preset.style)
                     } label: {
@@ -4788,23 +4939,34 @@ private struct CanvasCardColorEditor: View {
                             .overlay {
                                 Circle()
                                     .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                                if selected {
+                                    Circle().inset(by: -2).stroke(Color.primary, lineWidth: 1.5)
+                                }
                             }
+                            .frame(maxWidth: .infinity, minHeight: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(preset.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                     .help(preset.title)
                 }
             }
 
-            ColorPicker("Custom", selection: $pickerColor, supportsOpacity: false)
-                .onChange(of: pickerColor) { _, newValue in
+            ColorPicker("Custom", selection: Binding(
+                get: { pickerColor },
+                set: { newValue in
                     guard let style = CanvasNodeColorStyle.fromPickerColor(newValue, opacity: opacity) else { return }
                     apply(style)
                 }
+            ), supportsOpacity: false)
 
             HStack(spacing: 8) {
                 TextField("#RRGGBB", text: $colorCode)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
+                    .font(.system(.callout, design: .monospaced))
+                    .accessibilityLabel("Hex color code")
+                    .onChange(of: colorCode) { _, _ in hasInvalidCode = false }
                     .onSubmit(applyColorCode)
                     .overlay {
                         if hasInvalidCode {
@@ -4818,19 +4980,27 @@ private struct CanvasCardColorEditor: View {
                     Image(systemName: "checkmark")
                 }
                 .help("Apply color code")
+                .accessibilityLabel("Apply color code")
             }
-
-            HStack(spacing: 10) {
-                Text("Opacity")
+            if hasInvalidCode {
+                Text("Use 3, 6 or 8 hex digits.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            VStack(spacing: 4) {
+                HStack {
+                    Text("Opacity")
+                    Spacer(minLength: 4)
+                    Text("\(Int((opacity * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 Slider(value: $opacity, in: 0...1) { editing in
                     if !editing {
                         applyOpacity()
                     }
                 }
-                Text("\(Int((opacity * 100).rounded()))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 38, alignment: .trailing)
+                .accessibilityLabel("Card opacity")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -4900,8 +5070,14 @@ struct CanvasNodeCard: View {
     let onDelete: () -> Void
     let onTitleChange: (String) -> Void
     let onNoteChange: (String) -> Void
+    var isPaired = false
     @StateObject private var feedback = TransientFeedbackController()
     @State private var isEditingTitle = false
+    @FocusState private var titleFocused: Bool
+
+    private var editsPairedText: Bool {
+        isPaired && !node.locked && !CanvasNoteCardEditingPolicy.isLinkedReference(objectType: node.objectType)
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -4931,10 +5107,17 @@ struct CanvasNodeCard: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .environment(\.colorScheme, colorStyle?.contentScheme(over: colorScheme) ?? colorScheme)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: feedback.message)
         .onDisappear { feedback.cancel() }
+        .onChange(of: node.locked) { _, locked in
+            if locked, isEditingTitle {
+                isEditingTitle = false
+                onEditingChange(false)
+            }
+        }
         .contextMenu {
-            Button("Open") { onOpen() }
+            Button(editsPairedText ? "Edit Text…" : "Open") { onOpen() }
             Button("Copy") {
                 triggerFeedback("Copied") {
                     onCopy()
@@ -4944,8 +5127,10 @@ struct CanvasNodeCard: View {
                 Button(CanvasStartLinkContextMenuPolicy.title(for: .card)) { onStartLink() }
             }
             Button("Connect") { onConnect() }
-            Button("Toggle Note") { onToggleNote() }
-            Button("Delete Card", role: .destructive) { onDelete() }
+            if node.nodeType != .note, !node.locked {
+                Button(node.collapsed ? "Expand Details" : "Collapse Details") { onToggleNote() }
+            }
+            Button("Delete Card", role: .destructive, action: onDelete).disabled(node.locked)
         }
     }
 
@@ -5028,7 +5213,8 @@ struct CanvasNodeCard: View {
             titleView(cardSize: cardSize)
             Divider()
                 .opacity(0.28)
-            if CanvasNoteCardEditingPolicy.canEditBody(nodeType: node.nodeType, rendersDetails: rendersDetails, objectType: node.objectType) {
+            if !isPaired && CanvasNoteCardEditingPolicy.canEditBody(nodeType: node.nodeType,
+                rendersDetails: rendersDetails, objectType: node.objectType, isLocked: node.locked) {
                 CanvasNativeTextEditor(
                     text: noteBinding,
                     fontSize: bodyFontSize(for: cardSize),
@@ -5041,7 +5227,7 @@ struct CanvasNodeCard: View {
             } else {
                 Text(notePreview)
                     .font(.system(size: bodyFontSize(for: cardSize), weight: .regular))
-                    .foregroundStyle(CanvasNoteCardEditingPolicy.isLinkedReference(objectType: node.objectType) ? Color.primary : Color.secondary)
+                    .foregroundStyle(Color.primary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
@@ -5089,23 +5275,20 @@ struct CanvasNodeCard: View {
                     onInfo(.cardInfoButton)
                 }
             } label: {
-                CanvasSharpSymbol(systemName: "info.circle", pointSize: 12, weight: .semibold)
+                CanvasSharpSymbol(systemName: editsPairedText ? "pencil" : "info.circle", pointSize: 12, weight: .semibold)
                     .frame(width: 13, height: 13)
             }
             .buttonStyle(CardIconButtonStyle())
-            .help("Show details")
-            .accessibilityLabel("Show details for \(node.title)")
-            Button(role: .destructive) {
-                triggerFeedback(CanvasCardChromeButtonInteractionPolicy.feedbackMessage(for: .delete)) {
-                    onDelete()
-                }
-            } label: {
-                CanvasSharpSymbol(systemName: "trash", pointSize: 12, weight: .semibold)
+            .help(editsPairedText ? "Edit card text" : "Show details")
+            .accessibilityLabel(editsPairedText ? "Edit text for \(node.title)" : "Show details for \(node.title)")
+            Button(role: .destructive, action: onDelete) {
+                CanvasSharpSymbol(systemName: node.locked ? "lock" : "trash", pointSize: 12, weight: .semibold)
                     .frame(width: 13, height: 13)
             }
             .buttonStyle(CardIconButtonStyle())
-            .help("Delete card")
-            .accessibilityLabel("Delete card: \(node.title)")
+            .disabled(node.locked)
+            .help(node.locked ? "This card is locked" : "Delete card")
+            .accessibilityLabel(node.locked ? "Locked card: \(node.title)" : "Delete card: \(node.title)")
         }
     }
 
@@ -5115,6 +5298,14 @@ struct CanvasNodeCard: View {
             if isEditingTitle {
                 TextField("Title", text: titleBinding)
                     .textFieldStyle(.plain)
+                    .focused($titleFocused)
+                    .onAppear { titleFocused = true }
+                    .onChange(of: titleFocused) { _, focused in
+                        if !focused, isEditingTitle {
+                            isEditingTitle = false
+                            onEditingChange(false)
+                        }
+                    }
                     .font(.system(size: titleFontSize(for: cardSize), weight: .semibold))
                     .multilineTextAlignment(.center)
                     .lineLimit(1)
@@ -5136,7 +5327,7 @@ struct CanvasNodeCard: View {
                         isEditingTitle = true
                         onEditingChange(true)
                     }
-                    .help("Double-click to rename")
+                    .help("\(titleText)\nDouble-click to rename")
             }
         } else {
             adaptiveTitleText(cardSize: cardSize)
@@ -5150,7 +5341,7 @@ struct CanvasNodeCard: View {
         AdaptiveTitleText(
             text: titleText,
             baseFontSize: titleFontSize(for: cardSize),
-            minimumFontSize: 0.6,
+            minimumFontSize: 10,
             weight: .semibold
         )
         .frame(maxWidth: .infinity, minHeight: titleBoxHeight(for: cardSize), maxHeight: titleBoxHeight(for: cardSize), alignment: .center)
@@ -5176,8 +5367,10 @@ struct CanvasNodeCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(node.collapsed ? "Expand \(detailTitle)" : "Collapse \(detailTitle)")
+            .disabled(node.locked)
 
-            if node.collapsed ||
+            if node.locked || node.collapsed ||
                 !CanvasResourceCardNotePolicy.usesEditableScrollableEditor(
                     nodeType: node.nodeType,
                     isCollapsed: node.collapsed,
@@ -5270,7 +5463,8 @@ struct CanvasNodeCard: View {
     }
 
     private var canRenameTitle: Bool {
-        CanvasNoteCardEditingPolicy.canRenameTitle(nodeType: node.nodeType, objectType: node.objectType)
+        !isPaired && CanvasNoteCardEditingPolicy.canRenameTitle(
+            nodeType: node.nodeType, objectType: node.objectType, isLocked: node.locked)
     }
 
     private var titleBinding: Binding<String> {
@@ -5672,7 +5866,7 @@ private final class SharpTextDrawingView: NSView {
     }
 }
 
-private struct CanvasNativeTextEditor: NSViewRepresentable {
+struct CanvasNativeTextEditor: NSViewRepresentable {
     @Binding var text: String
     let fontSize: CGFloat
     let weight: NSFont.Weight
@@ -5712,28 +5906,26 @@ private struct CanvasNativeTextEditor: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
-        context.coordinator.update(text: $text, modelText: text, onEditingChange: onEditingChange)
-        if !context.coordinator.isEditing, textView.string != text {
-            textView.string = text
-            context.coordinator.acceptModelText(text)
+        let value = text
+        context.coordinator.update(text: $text, modelText: value, onEditingChange: onEditingChange)
+        if !context.coordinator.isEditing, !textView.hasMarkedText(), textView.string != value {
+            textView.string = value
         }
         configureTextView(textView)
     }
 
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
-        if let textView = nsView.documentView as? NSTextView {
-            coordinator.commitDeferred(textView.string)
-        } else {
-            coordinator.cancelPendingCommit()
-        }
+        (nsView.documentView as? NSTextView)?.delegate = nil
+        coordinator.commitDeferred()
         coordinator.finishEditing()
     }
 
     private func configureTextView(_ textView: NSTextView) {
-        textView.font = .systemFont(ofSize: fontSize, weight: weight)
-        textView.textColor = textColor
-        textView.insertionPointColor = textColor
-        textView.setAccessibilityLabel(accessibilityName)
+        let font = NSFont.systemFont(ofSize: fontSize, weight: weight)
+        if textView.font != font { textView.font = font }
+        if textView.textColor != textColor { textView.textColor = textColor }
+        if textView.insertionPointColor != textColor { textView.insertionPointColor = textColor }
+        if textView.accessibilityLabel() != accessibilityName { textView.setAccessibilityLabel(accessibilityName) }
     }
 
     @MainActor
@@ -5758,28 +5950,22 @@ private struct CanvasNativeTextEditor: NSViewRepresentable {
             }
         }
 
-        func acceptModelText(_ value: String) {
-            latestText = value
-        }
-
         func textDidBeginEditing(_: Notification) {
             isEditing = true
             onEditingChange(true)
         }
 
         func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
+            guard let textView = notification.object as? NSTextView, !textView.hasMarkedText() else { return }
             latestText = textView.string
             scheduleCommit()
         }
 
         func textDidEndEditing(_ notification: Notification) {
-            finishEditing()
-            if let textView = notification.object as? NSTextView {
-                commitImmediately(textView.string)
-            } else {
+            if pendingCommitTask != nil {
                 commitImmediately(latestText)
             }
+            finishEditing()
         }
 
         func commitImmediately(_ value: String) {
@@ -5789,11 +5975,15 @@ private struct CanvasNativeTextEditor: NSViewRepresentable {
             text.wrappedValue = value
         }
 
-        func commitDeferred(_ value: String) {
+        func commitDeferred() {
+            guard pendingCommitTask != nil else { return }
             cancelPendingCommit()
-            latestText = value
-            Task { @MainActor [weak self] in
-                self?.commitImmediately(value)
+            // The coordinator may be released as soon as the editor is removed.
+            // Carry just the pending write, never replay an idle viewer's text.
+            let binding = text
+            let value = latestText
+            Task { @MainActor in
+                binding.wrappedValue = value
             }
         }
 
@@ -5829,6 +6019,7 @@ private final class CardTextScrollView: NSScrollView {
 }
 
 private struct CanvasEmptyStateView: View {
+    let allowsFileDrop: Bool
     let onAddNote: () -> Void
 
     var body: some View {
@@ -5840,9 +6031,11 @@ private struct CanvasEmptyStateView: View {
             VStack(spacing: 4) {
                 Text("Start this canvas")
                     .font(.headline)
-                Text("Drop files here")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if allowsFileDrop {
+                    Text("Drop files here")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Button(action: onAddNote) {
@@ -5889,9 +6082,8 @@ private struct FittingTitleCacheKey: Equatable {
 private final class FittingTitleDrawingView: NSView {
     private var titleText = " "
     private var baseFontSize: CGFloat = 14
-    private var minimumFontSize: CGFloat = 0.6
+    private var minimumFontSize: CGFloat = 10
     private var fittingWeight: NSFont.Weight = .semibold
-    private let absoluteMinimumFontSize: CGFloat = 0.2
     private var cachedFittingKey: FittingTitleCacheKey?
     private var cachedFittingFontSize: CGFloat?
 
@@ -5905,8 +6097,8 @@ private final class FittingTitleDrawingView: NSView {
 
     func configure(text: String, baseFontSize: CGFloat, minimumFontSize: CGFloat, weight: NSFont.Weight) {
         let normalizedText = text.isEmpty ? " " : text
-        let normalizedBaseFontSize = max(baseFontSize, minimumFontSize)
-        let normalizedMinimumFontSize = max(absoluteMinimumFontSize, minimumFontSize)
+        let normalizedMinimumFontSize = max(10, minimumFontSize)
+        let normalizedBaseFontSize = max(baseFontSize, normalizedMinimumFontSize)
         guard titleText != normalizedText ||
               self.baseFontSize != normalizedBaseFontSize ||
               self.minimumFontSize != normalizedMinimumFontSize ||
@@ -5961,7 +6153,7 @@ private final class FittingTitleDrawingView: NSView {
 
         (titleText as NSString).draw(
             with: drawRect,
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
             attributes: attributes
         )
     }
@@ -5988,14 +6180,16 @@ private final class FittingTitleDrawingView: NSView {
             return baseFontSize
         }
 
-        var low = minimumFontSize
-        while low > absoluteMinimumFontSize && !titleFits(fontSize: low, in: available) {
-            low = max(absoluteMinimumFontSize, low * 0.65)
+        if !titleFits(fontSize: minimumFontSize, in: available) {
+            cachedFittingKey = key
+            cachedFittingFontSize = minimumFontSize
+            return minimumFontSize
         }
 
+        var low = minimumFontSize
         var high = max(baseFontSize, low)
         var best = low
-        for _ in 0..<14 {
+        for _ in 0..<7 {
             let candidate = (low + high) / 2
             if titleFits(fontSize: candidate, in: available) {
                 best = candidate
@@ -6121,29 +6315,87 @@ struct ScrollWheelSequencePassThroughCache {
     }
 }
 
+enum CanvasWindowPlaybackPolicy {
+    static func allowsFlow(
+        isKeyWindow: Bool,
+        isVisible: Bool,
+        lowPowerMode: Bool,
+        thermalState: ProcessInfo.ThermalState
+    ) -> Bool {
+        isKeyWindow && isVisible && !lowPowerMode && (thermalState == .nominal || thermalState == .fair)
+    }
+}
+
 private struct CanvasScrollWheelMonitor: NSViewRepresentable {
+    let onFlowAvailability: (Bool) -> Void
     let onScroll: (Double, CGPoint) -> Void
 
     func makeNSView(context _: Context) -> ScrollWheelMonitorView {
         let view = ScrollWheelMonitorView()
+        view.onFlowAvailability = onFlowAvailability
         view.onScroll = onScroll
-        view.installMonitorIfNeeded()
         return view
     }
 
     func updateNSView(_ nsView: ScrollWheelMonitorView, context _: Context) {
+        nsView.onFlowAvailability = onFlowAvailability
         nsView.onScroll = onScroll
     }
 
     static func dismantleNSView(_ nsView: ScrollWheelMonitorView, coordinator _: ()) {
+        nsView.onFlowAvailability = nil
+        nsView.onScroll = nil
         nsView.removeMonitor()
     }
 }
 
-private final class ScrollWheelMonitorView: NSView {
+final class ScrollWheelMonitorView: NSView {
+    var onFlowAvailability: ((Bool) -> Void)?
     var onScroll: ((Double, CGPoint) -> Void)?
     private var monitor: Any?
     private var scrollSequencePassThroughCache = ScrollWheelSequencePassThroughCache()
+    private var lastFlowAvailability: Bool?
+    private static let windowChanges: [Notification.Name] = [
+        NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+        NSWindow.didDeminiaturizeNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification
+    ]
+    private static let powerChanges: [Notification.Name] = [
+        .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification
+    ]
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeMonitor()
+        if let window {
+            installMonitorIfNeeded()
+            for name in Self.windowChanges + Self.powerChanges {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(playbackConditionsChanged(_:)), name: name,
+                    object: Self.windowChanges.contains(name) ? window : nil
+                )
+            }
+        }
+        playbackConditionsChanged()
+    }
+
+    // Power notifications can arrive off the main thread. Deferring also
+    // avoids changing SwiftUI state during AppKit's view attachment pass.
+    @objc nonisolated private func playbackConditionsChanged(_ notification: Notification? = nil) {
+        Task { @MainActor [weak self] in
+            guard let self, let onFlowAvailability else { return }
+            let process = ProcessInfo.processInfo
+            let allowed = CanvasWindowPlaybackPolicy.allowsFlow(
+                isKeyWindow: window?.isKeyWindow == true,
+                isVisible: window?.occlusionState.contains(.visible) == true && window?.isMiniaturized == false,
+                lowPowerMode: process.isLowPowerModeEnabled,
+                thermalState: process.thermalState
+            )
+            if lastFlowAvailability != allowed {
+                lastFlowAvailability = allowed
+                onFlowAvailability(allowed)
+            }
+        }
+    }
 
     override var isFlipped: Bool {
         true
@@ -6218,6 +6470,9 @@ private final class ScrollWheelMonitorView: NSView {
     }
 
     func removeMonitor() {
+        for name in Self.windowChanges + Self.powerChanges {
+            NotificationCenter.default.removeObserver(self, name: name, object: nil)
+        }
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
@@ -6228,14 +6483,15 @@ private final class ScrollWheelMonitorView: NSView {
 
 private struct CanvasFileDropDelegate: DropDelegate {
     @Binding var isTargeted: Bool
+    let isEnabled: Bool
     let onDrop: ([NSItemProvider], CGPoint) -> Void
 
     func validateDrop(info: DropInfo) -> Bool {
-        !info.itemProviders(for: [UTType.fileURL]).isEmpty
+        isEnabled && !info.itemProviders(for: [UTType.fileURL]).isEmpty
     }
 
     func dropEntered(info: DropInfo) {
-        isTargeted = true
+        isTargeted = isEnabled
     }
 
     func dropExited(info: DropInfo) {
@@ -6244,7 +6500,7 @@ private struct CanvasFileDropDelegate: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         let providers = info.itemProviders(for: [UTType.fileURL])
-        guard !providers.isEmpty else {
+        guard isEnabled, !providers.isEmpty else {
             isTargeted = false
             return false
         }
@@ -6256,6 +6512,8 @@ private struct CanvasFileDropDelegate: DropDelegate {
 
 struct CanvasFrameCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var titleFocused: Bool
     let node: CanvasNodeModel
     let isSelected: Bool
     let isConnectionSource: Bool
@@ -6268,11 +6526,13 @@ struct CanvasFrameCard: View {
     let onDelete: () -> Void
     let onTitleChange: (String) -> Void
     let onNoteChange: (String) -> Void
+    var isPaired = false
     @StateObject private var feedback = TransientFeedbackController()
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             frameContent
+            .environment(\.colorScheme, colorStyle?.contentScheme(over: colorScheme) ?? colorScheme)
             .padding(12)
             .background(frameBackground)
             .overlay {
@@ -6298,6 +6558,9 @@ struct CanvasFrameCard: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: feedback.message)
         .onDisappear { feedback.cancel() }
         .contextMenu {
+            if isPaired {
+                Button(node.locked ? "Show Details" : "Edit Text…") { onInfo(.cardInfoButton) }
+            }
             Button("Copy Note") {
                 triggerFeedback("Copied") {
                     onCopy()
@@ -6307,7 +6570,7 @@ struct CanvasFrameCard: View {
                 Button(CanvasStartLinkContextMenuPolicy.title(for: .frame), action: onStartLink)
             }
             Button("Connect", action: onConnect)
-            Button("Delete Frame", role: .destructive, action: onDelete)
+            Button("Delete Frame", role: .destructive, action: onDelete).disabled(node.locked)
         }
     }
 
@@ -6318,16 +6581,22 @@ struct CanvasFrameCard: View {
                 HStack(spacing: 8) {
                     CanvasSharpSymbol(systemName: "rectangle.dashed", pointSize: 12.5, weight: .semibold)
                         .frame(width: 15, height: 15)
-                    TextField("Frame name", text: titleBinding)
-                        .textFieldStyle(.plain)
-                        .font(.headline)
-                        .lineLimit(1)
-                        .onSubmit {
-                            onEditingChange(false)
-                        }
-                        .onExitCommand {
-                            onEditingChange(false)
-                        }
+                    if isPaired || node.locked {
+                        Text(node.title)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .help(node.title)
+                            .onTapGesture(count: 2) { onInfo(.cardInfoButton) }
+                    } else {
+                        TextField("Frame name", text: titleBinding)
+                            .textFieldStyle(.plain)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .focused($titleFocused)
+                            .onChange(of: titleFocused) { _, focused in onEditingChange(focused) }
+                            .onSubmit { titleFocused = false }
+                            .onExitCommand { titleFocused = false }
+                    }
                     Spacer()
                     Button {
                         triggerFeedback(CanvasCardChromeButtonInteractionPolicy.feedbackMessage(for: .copy)) {
@@ -6345,34 +6614,40 @@ struct CanvasFrameCard: View {
                             onInfo(.cardInfoButton)
                         }
                     } label: {
-                        CanvasSharpSymbol(systemName: "info.circle", pointSize: 12, weight: .semibold)
+                        CanvasSharpSymbol(systemName: isPaired && !node.locked ? "pencil" : "info.circle",
+                            pointSize: 12, weight: .semibold)
                             .frame(width: 13, height: 13)
                     }
                     .buttonStyle(CardIconButtonStyle())
-                    .help("Show details")
-                    .accessibilityLabel("Show details for frame \(node.title)")
-                    Button(role: .destructive) {
-                        triggerFeedback(CanvasCardChromeButtonInteractionPolicy.feedbackMessage(for: .delete)) {
-                            onDelete()
-                        }
-                    } label: {
-                        CanvasSharpSymbol(systemName: "trash", pointSize: 12, weight: .semibold)
+                    .help(isPaired && !node.locked ? "Edit frame text" : "Show details")
+                    .accessibilityLabel(isPaired && !node.locked ? "Edit frame \(node.title)" : "Show details for frame \(node.title)")
+                    Button(role: .destructive, action: onDelete) {
+                        CanvasSharpSymbol(systemName: node.locked ? "lock" : "trash", pointSize: 12, weight: .semibold)
                             .frame(width: 13, height: 13)
                     }
                     .buttonStyle(CardIconButtonStyle())
-                    .help("Delete frame")
-                    .accessibilityLabel("Delete frame: \(node.title)")
+                    .disabled(node.locked)
+                    .help(node.locked ? "This frame is locked" : "Delete frame")
+                    .accessibilityLabel(node.locked ? "Locked frame: \(node.title)" : "Delete frame: \(node.title)")
                 }
 
-                CanvasNativeTextEditor(
-                    text: noteBinding,
-                    fontSize: 12,
-                    weight: .semibold,
-                    textColor: NSColor.labelColor.withAlphaComponent(0.86),
-                    accessibilityName: "Note for frame \(node.title)",
-                    onEditingChange: onEditingChange
-                )
-                    .frame(maxWidth: .infinity, minHeight: 46, maxHeight: 72)
+                if isPaired || node.locked {
+                    Text(node.body)
+                        .font(.callout)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onTapGesture(count: 2) { onInfo(.cardInfoButton) }
+                } else {
+                    CanvasNativeTextEditor(
+                        text: noteBinding,
+                        fontSize: 12,
+                        weight: .semibold,
+                        textColor: NSColor.labelColor.withAlphaComponent(0.86),
+                        accessibilityName: "Note for frame \(node.title)",
+                        onEditingChange: onEditingChange
+                    )
+                        .frame(maxWidth: .infinity, minHeight: 46, maxHeight: 72)
+                }
                 Spacer()
             }
         } else {
@@ -6454,6 +6729,10 @@ private struct CanvasEdgeWorldScreenMetrics {
     let dashPhaseScale: Double
     let arrowLength: Double
     let arrowHalfWidth: Double
+
+    var paintMargin: Double {
+        max(hypot(arrowLength, arrowHalfWidth), baseStrokeWidth, selectedStrokeWidth, flowStrokeWidth) + 2 * dashPhaseScale
+    }
 }
 
 private struct CanvasEdgeControlWorldScreenMetrics {
@@ -6464,9 +6743,53 @@ private struct CanvasEdgeControlWorldScreenMetrics {
     let shadowY: Double
 }
 
-private struct CanvasPreparedEdgePath {
+struct CanvasPreparedEdgePath {
     let id: String
     let path: Path
+}
+
+struct CanvasEdgePaintPlan {
+    private(set) var paths: [CanvasPreparedEdgePath] = []
+    private(set) var arrowSegments: [CanvasEdgeSegment] = []
+    private(set) var routedPointCount = 0
+    private var paintBounds = CGRect.null
+
+    /// A small link must not require a full-window texture on every animation tick.
+    /// Align the crop to the original backing grid, keeping the arrowheads and caps.
+    func backingRect(in viewport: CGRect, scale: Double, margin: Double) -> CGRect {
+        guard !paintBounds.isNull, !viewport.isEmpty, scale.isFinite, scale > 0,
+              margin.isFinite, margin >= 0 else { return viewport }
+        let crop = paintBounds.insetBy(dx: -margin, dy: -margin).intersection(viewport)
+        guard !crop.isEmpty, crop.width * crop.height < 0.85 * viewport.width * viewport.height else { return viewport }
+        let dx = floor((crop.minX - viewport.minX) * scale) / scale
+        let dy = floor((crop.minY - viewport.minY) * scale) / scale
+        let right = ceil((crop.maxX - viewport.minX) * scale) / scale
+        let bottom = ceil((crop.maxY - viewport.minY) * scale) / scale
+        let aligned = CGRect(x: viewport.minX + dx, y: viewport.minY + dy, width: right - dx, height: bottom - dy)
+        return aligned.isEmpty || aligned.isInfinite ? viewport : aligned.intersection(viewport)
+    }
+
+    init(segments: [CanvasEdgeSegment], renderRect: CGRect) {
+        guard !renderRect.isEmpty, !renderRect.isInfinite else { return }
+        for segment in segments {
+            let path = EdgePathFactory.curve(
+                start: segment.start, end: segment.end,
+                startDirection: segment.startDirection, endDirection: segment.endDirection,
+                control: segment.control, routePoints: segment.routePoints
+            )
+            // Keep horizontal and vertical strokes even when one dimension of
+            // the mathematical bounding box is zero.
+            let bounds = path.boundingRect.insetBy(dx: -1, dy: -1)
+            guard bounds.intersects(renderRect) else { continue }
+            paintBounds = paintBounds.union(bounds)
+            paths.append(CanvasPreparedEdgePath(id: segment.id, path: path))
+            routedPointCount += segment.routePoints.count
+            if (segment.sourceArrowRaw != "none" && renderRect.contains(segment.start)) ||
+                (segment.targetArrowRaw != "none" && renderRect.contains(segment.end)) {
+                arrowSegments.append(segment)
+            }
+        }
+    }
 }
 
 private struct CanvasEdgeStrokeLayer: View {
@@ -6552,7 +6875,6 @@ private struct CanvasEdgeStrokeLayer: View {
 
 private struct CanvasEdgeArrowHeadLayer: View {
     let segments: [CanvasEdgeSegment]
-    let transientControlPoints: [String: CGPoint]
     let selectedEdgeIDs: Set<String>
     let theme: CanvasGlowTheme
     let isAnimated: Bool

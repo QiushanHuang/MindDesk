@@ -41,22 +41,50 @@ public enum ShellQuoter {
     }
 
     public static func changeDirectoryCommand(workingDirectory: String) -> String {
-        "cd -- \(singleQuote(workingDirectory))"
+        "cd -- \(singleLineArgument(workingDirectory))"
     }
 
     public static func terminalCommand(command: String, workingDirectory: String) -> String {
-        "\(changeDirectoryCommand(workingDirectory: workingDirectory)) && \(command)"
+        let cd = changeDirectoryCommand(workingDirectory: workingDirectory)
+        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return cd }
+        // The shell must see one right-hand side of &&, even for multiline scripts,
+        // comments, pipelines, background jobs or fallback lists. Quote the entire
+        // reviewed script as data until cd succeeds. Keep simple commands readable.
+        if command.unicodeScalars.allSatisfy({ simpleCharacters.contains($0) }) {
+            return "\(cd) && \(command)"
+        }
+        return "\(cd) && builtin eval -- \(singleLineArgument(command))"
     }
 
     public static func terminalPrefillCommand(command: String, workingDirectory: String) -> String {
-        let flattenedCommand = command
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ; ")
-        guard !flattenedCommand.isEmpty else {
-            return changeDirectoryCommand(workingDirectory: workingDirectory)
+        terminalCommand(command: command, workingDirectory: workingDirectory)
+    }
+
+    private static let simpleCharacters = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 +-,./_:=@%"
+    )
+
+    /// Bash and zsh decode ANSI-C quoting only after the input is submitted.
+    /// Literal line breaks, tabs or control keys must never reach keystroke.
+    private static func singleLineArgument(_ value: String) -> String {
+        let special = CharacterSet.controlCharacters.union(.newlines)
+        guard value.unicodeScalars.contains(where: special.contains) else { return singleQuote(value) }
+        var output = "$'"
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\\": output += "\\\\"
+            case "'": output += "\\'"
+            case "\n": output += "\\n"
+            case "\r": output += "\\r"
+            case "\t": output += "\\t"
+            default:
+                if special.contains(scalar) {
+                    for byte in String(scalar).utf8 { output += String(format: "\\%03o", byte) }
+                } else {
+                    output.unicodeScalars.append(scalar)
+                }
+            }
         }
-        return "\(changeDirectoryCommand(workingDirectory: workingDirectory)) && \(flattenedCommand)"
+        return output + "'"
     }
 }

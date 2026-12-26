@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="28" viewBox="0 0 112 28" role="img">
+  <title>Changelog</title>
+  <rect width="112" height="28" rx="7" fill="#e7eff5"/>
+  <path transform="translate(11 6)" d="M1 3v4h4M1 7a7 7 0 1 1 1 5M8 4v4l3 2" fill="none" stroke="#173852" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="67.5" y="19" text-anchor="middle" fill="#173852" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,PingFang SC,Microsoft YaHei,sans-serif" font-size="13" font-weight="600">Changelog</text>
+</svg>

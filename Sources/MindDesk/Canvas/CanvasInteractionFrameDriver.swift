@@ -97,6 +97,17 @@ final class CanvasInteractionFrameDriver: NSObject, ObservableObject {
         performDebouncedCommit(generation: generation)
     }
 
+    /// A new exact navigation target supersedes pending camera samples. Never
+    /// replay them against the new viewport or discard unrelated card work.
+    func cancelViewportUpdates() {
+        pendingUpdates.removeValue(forKey: .viewport)
+        pendingUpdates.removeValue(forKey: .magnify)
+        scrollAccumulator = CanvasScrollFrameAccumulator()
+        pendingScrollUpdate = nil
+        cancelDebouncedCommit()
+        pauseDisplayLinkIfIdle()
+    }
+
     func cancelAll() {
         pendingUpdates.removeAll()
         scrollAccumulator = CanvasScrollFrameAccumulator()
